@@ -1,0 +1,105 @@
+{
+  "schema_version": 1,
+  "drivers": [
+    {
+      "id": "rbeaver-driver-mssql",
+      "name": "Microsoft SQL Server (External)",
+      "engine_id": "mssql",
+      "version": "0.1.0",
+      "dialect_compat": "postgre_sql",
+      "transport": "stdio_json_rpc",
+      "default_port": 1433,
+      "executable": "rbeaver-driver-mssql.exe",
+      "args": ["--stdio"],
+      "platforms": {
+        "x86_64-pc-windows-msvc": {
+          "url": "https://example.invalid/rbeaver-drivers/mssql/0.1.0/rbeaver-driver-mssql-win64.zip",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+          "archive_format": "zip"
+        }
+      },
+      "capabilities": {
+        "supports_transactions": true,
+        "supports_cancel": true,
+        "supports_explain": true,
+        "supports_schemas": true,
+        "supports_ssh_tunnel": true
+      }
+    },
+    {
+      "id": "rbeaver-driver-oracle",
+      "name": "Oracle Database (External)",
+      "engine_id": "oracle",
+      "version": "0.1.0",
+      "dialect_compat": "postgre_sql",
+      "transport": "stdio_json_rpc",
+      "default_port": 1521,
+      "executable": "rbeaver-driver-oracle.exe",
+      "args": ["--stdio"],
+      "platforms": {
+        "x86_64-pc-windows-msvc": {
+          "url": "https://example.invalid/rbeaver-drivers/oracle/0.1.0/rbeaver-driver-oracle-win64.zip",
+          "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+          "archive_format": "zip"
+        }
+      },
+      "capabilities": {
+        "supports_transactions": true,
+        "supports_cancel": true,
+        "supports_explain": true,
+        "supports_schemas": true,
+        "supports_ssh_tunnel": true
+      }
+    },
+    {
+      "id": "rbeaver-driver-clickhouse",
+      "name": "ClickHouse (External)",
+      "engine_id": "clickhouse",
+      "version": "0.1.0",
+      "dialect_compat": "my_sql",
+      "transport": "arrow_flight_sql",
+      "default_port": 8123,
+      "executable": "rbeaver-driver-clickhouse.exe",
+      "args": ["--stdio"],
+      "platforms": {
+        "x86_64-pc-windows-msvc": {
+          "url": "https://example.invalid/rbeaver-drivers/clickhouse/0.1.0/rbeaver-driver-clickhouse-win64.zip",
+          "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+          "archive_format": "zip"
+        }
+      },
+      "capabilities": {
+        "supports_transactions": false,
+        "supports_cancel": true,
+        "supports_explain": true,
+        "supports_schemas": true,
+        "supports_ssh_tunnel": true
+      }
+    },
+    {
+      "id": "rbeaver-driver-duckdb",
+      "name": "DuckDB (External)",
+      "engine_id": "duckdb",
+      "version": "0.1.0",
+      "dialect_compat": "postgre_sql",
+      "transport": "adbc_native",
+      "default_port": 0,
+      "executable": "rbeaver-driver-duckdb.exe",
+      "args": ["--stdio"],
+      "platforms": {
+        "x86_64-pc-windows-msvc": {
+          "url": "https://example.invalid/rbeaver-drivers/duckdb/0.1.0/rbeaver-driver-duckdb-win64.zip",
+          "sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+          "archive_format": "zip"
+        }
+      },
+      "capabilities": {
+        "supports_transactions": true,
+        "supports_cancel": true,
+        "supports_explain": true,
+        "supports_schemas": true,
+        "supports_ssh_tunnel": false
+      }
+    }
+  ]
+}

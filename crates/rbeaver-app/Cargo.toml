@@ -1,0 +1,29 @@
+[package]
+name = "rbeaver-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rbeaver"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+gpui-kit.workspace = true
+lsp-types.workspace = true
+rbeaver-core.workspace = true
+rbeaver-driver-mysql.workspace = true
+rbeaver-driver-postgres.workspace = true
+rbeaver-storage.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+mimalloc.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winresource.workspace = true

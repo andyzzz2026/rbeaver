@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+*.pdb
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+!.vscode/settings.json

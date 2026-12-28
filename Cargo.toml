@@ -1,0 +1,63 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/rbeaver-core",
+    "crates/rbeaver-storage",
+    "crates/rbeaver-driver-mysql",
+    "crates/rbeaver-driver-postgres",
+    "crates/rbeaver-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Internal crates
+rbeaver-core = { path = "crates/rbeaver-core" }
+rbeaver-storage = { path = "crates/rbeaver-storage" }
+rbeaver-driver-mysql = { path = "crates/rbeaver-driver-mysql" }
+rbeaver-driver-postgres = { path = "crates/rbeaver-driver-postgres" }
+
+# UI Stack (GPUI + GPUI Component + Bundled Assets via gpui-kit)
+gpui-kit = { version = "=1.2.0", features = ["tree-sitter-sql"] }
+lsp-types = "0.97"
+
+# Async runtime & logging
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "process"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# --- Phase 01 (Core + Storage) ---
+tokio-util = "0.7"
+async-trait = "0.1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+compact_str = { version = "0.9", features = ["serde"] }
+bytes = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service"] }
+directories = "6"
+
+# --- Phase 02 (SSH + Drivers) ---
+futures = "0.3"
+mysql_async = { version = "0.37", default-features = false, features = ["default-rustls-ring"] }
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
+tokio-postgres-rustls = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+russh = { version = "0.67", default-features = false, features = ["flate2", "ring", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
+
+# --- Phase 10 (Memory Allocator + Windows Packaging) ---
+mimalloc = { version = "0.1", default-features = false }
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

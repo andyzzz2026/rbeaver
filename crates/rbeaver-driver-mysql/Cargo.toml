@@ -1,0 +1,15 @@
+[package]
+name = "rbeaver-driver-mysql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+compact_str.workspace = true
+mysql_async.workspace = true
+rbeaver-core.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
