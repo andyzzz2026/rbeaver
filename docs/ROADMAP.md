@@ -14,5 +14,18 @@ All 11 core development phases (`00`–`10`) are complete (detailed phase specs 
 
 ## Remaining / Upcoming
 
+- **Special Data Types & Data Grid UX Backlog:**
+  - **PostgreSQL Complex Types:**
+    - `Range` & `Multirange` (`int4range`, `numrange`, `tsrange`, `tstzrange`, `daterange`, `*multirange`).
+    - `Full-Text Search` (`tsvector`, `tsquery`).
+    - Generalized arrays for all element types (`jsonb[]`, `numeric[]`, `date[]`, `timestamptz[]`, `inet[]`, custom enum arrays) and multi-dimensional arrays (`int[][]`, `text[][]`).
+    - PostGIS (`geometry`, `geography` — EWKB ↔ WKT decoding/encoding).
+  - **MySQL / MariaDB Specialized Types:**
+    - Spatial / GIS (`GEOMETRY`, `POINT`, `LINESTRING`, `POLYGON`, ...): decode 4-byte SRID + WKB → WKT for display and emit `ST_GeomFromText(...)` / `ST_GeomFromWKB(...)` for `UPDATE` / `INSERT`.
+    - Friendly `BIT(size)` formatting (`b'101'`) and optional boolean checkbox toggle for `BIT(1)` / `TINYINT(1)`.
+  - **Data Grid & Value Inspector UX:**
+    - Enum value dropdown selector for `ENUM` columns (MySQL & PostgreSQL).
+    - **Load from File / Save to File** and inline image preview (PNG/JPEG/WebP) for `BLOB` / `bytea` cells.
+    - Editable Hex Editor mode in Value Inspector for small binary payloads.
 - **External Driver Workers:** Implement concrete out-of-process drivers for **MSSQL**, **Oracle**, **ClickHouse**, and **DuckDB** following [EXTERNAL_DRIVERS.md](EXTERNAL_DRIVERS.md) and [drivers.example.json](drivers.example.json) (plus optional ADBC / Arrow Flight SQL transports and auto-download UI with SHA-256 verification).
 - **Live DB QA:** Run manual end-to-end QA against live MySQL/MariaDB and PostgreSQL instances (including the ignored integration tests).

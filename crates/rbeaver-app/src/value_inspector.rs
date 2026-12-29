@@ -14,8 +14,8 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rbeaver_core::{
-    CellValue, ColumnMeta, ColumnType, format_hex_dump, looks_like_json, parse_cell_input,
-    try_pretty_json,
+    CellValue, ColumnMeta, ColumnType, MAX_INLINE_BINARY_EDIT_BYTES, format_hex_dump,
+    looks_like_json, parse_cell_input, try_pretty_json,
 };
 use uuid::Uuid;
 
@@ -220,13 +220,20 @@ impl ValueInspectorView {
         let raw_text = match &cell.value {
             CellValue::Null => String::new(),
             CellValue::Bytes(b) => {
-                let mut hex = String::with_capacity(2 + b.len() * 2);
-                hex.push_str("0x");
-                for byte in b.iter() {
-                    use std::fmt::Write as _;
-                    let _ = write!(&mut hex, "{byte:02X}");
+                if b.len() > MAX_INLINE_BINARY_EDIT_BYTES {
+                    format!(
+                        "[Binary payload: {} bytes — too large for text view; inspect in Hex mode]",
+                        b.len()
+                    )
+                } else {
+                    let mut hex = String::with_capacity(2 + b.len() * 2);
+                    hex.push_str("0x");
+                    for byte in b.iter() {
+                        use std::fmt::Write as _;
+                        let _ = write!(&mut hex, "{byte:02X}");
+                    }
+                    hex
                 }
-                hex
             }
             other => other.to_display_string().to_string(),
         };
@@ -239,7 +246,9 @@ impl ValueInspectorView {
         };
 
         // JSON pretty-print + validity status
-        let (json_display, json_valid) = if cell.value.is_null() {
+        let (json_display, json_valid) = if cell.value.is_null()
+            || matches!(cell.value, CellValue::Bytes(_))
+        {
             (String::new(), None)
         } else {
             match try_pretty_json(&raw_text) {

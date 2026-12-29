@@ -24,8 +24,8 @@ use gpui_kit::*;
 use rbeaver_core::{
     CellValue, ColumnMeta, ColumnType, DEFAULT_FETCH_LIMIT, EditBuffer, EngineKind, ExportFormat,
     ExportOptions, FilterColumnHint, GenerateSqlKind, GridEditability, GridSortSpec, QueryRequest,
-    ResultBatch, SortDirection, SqlGenTarget, check_grid_editability, check_read_only,
-    compute_text_column_widths, export_batch_to_writer, format_aligned_text_line,
+    ResultBatch, SortDirection, SqlGenTarget, cell_edit_block_reason, check_grid_editability,
+    check_read_only, compute_text_column_widths, export_batch_to_writer, format_aligned_text_line,
     format_aligned_text_separator, format_cell_for_grid, format_cell_value_for_grid,
     format_csv_row, generate_fallback_create_table_sql, generate_sql_for_rows,
     infer_source_table_name, is_numeric_column_type, parse_cell_input, rewrite_query_for_grid,
@@ -549,14 +549,23 @@ impl DataGridView {
             let meta = self.batch.columns.get(col)?.clone();
             let value = self.edit_buffer.effective_cell(&self.batch, row, col)?;
             let is_dirty = self.edit_buffer.is_cell_dirty(&self.batch, row, col);
+            let (cell_editable, cell_ro_reason) = if editable {
+                if let Some(reason) = cell_edit_block_reason(&meta, &value) {
+                    (false, Some(reason))
+                } else {
+                    (true, None)
+                }
+            } else {
+                (false, read_only_reason.clone())
+            };
             Some(InspectedCell {
                 row,
                 col,
                 column: meta,
                 value,
                 is_dirty,
-                editable,
-                read_only_reason: read_only_reason.clone(),
+                editable: cell_editable,
+                read_only_reason: cell_ro_reason,
             })
         });
 
@@ -584,14 +593,29 @@ impl DataGridView {
             return;
         }
 
+        let effective_val = self
+            .edit_buffer
+            .effective_cell(&self.batch, row, col)
+            .unwrap_or(CellValue::Null);
+        if let Some(meta) = self.batch.columns.get(col)
+            && let Some(reason) = cell_edit_block_reason(meta, &effective_val)
+        {
+            self.selected_row = Some(row);
+            self.selected_col = Some(col);
+            self.last_error = Some(reason.into());
+            self.inspector_needs_sync = true;
+            cx.notify();
+            return;
+        }
+
         self.selected_row = Some(row);
         self.selected_col = Some(col);
         self.editing_cell = Some((row, col));
         self.last_error = None;
 
-        let initial_text = match self.edit_buffer.effective_cell(&self.batch, row, col) {
-            Some(CellValue::Null) | None => String::new(),
-            Some(CellValue::Bytes(b)) => {
+        let initial_text = match effective_val {
+            CellValue::Null => String::new(),
+            CellValue::Bytes(b) => {
                 let mut hex = String::with_capacity(2 + b.len() * 2);
                 hex.push_str("0x");
                 for byte in b.iter() {
@@ -600,7 +624,7 @@ impl DataGridView {
                 }
                 hex
             }
-            Some(other) => other.to_display_string().to_string(),
+            other => other.to_display_string().to_string(),
         };
 
         self.inline_input.update(cx, |input, cx| {

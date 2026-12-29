@@ -147,7 +147,12 @@ impl CellValue {
                 }
             }
             Self::Text(s) => {
-                let escaped = s.replace('\'', "''");
+                let escaped = match engine {
+                    EngineKind::MySql | EngineKind::MariaDb => {
+                        s.replace('\\', "\\\\").replace('\'', "''")
+                    }
+                    EngineKind::PostgreSql => s.replace('\'', "''"),
+                };
                 format!("'{escaped}'")
             }
             Self::Bytes(b) => {

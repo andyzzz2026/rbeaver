@@ -9,8 +9,46 @@ use compact_str::CompactString;
 
 use crate::config::EngineKind;
 use crate::error::CoreResult;
-use crate::result::{CellValue, ColumnType, ResultBatch};
+use crate::result::{CellValue, ColumnMeta, ColumnType, ResultBatch};
 use crate::schema_diff::{RowDmlOp, generate_dml_for_engine};
+
+/// Maximum number of bytes rendered in the Value Inspector Hex dump to prevent UI stalls.
+pub const MAX_HEX_DUMP_BYTES: usize = 64 * 1024;
+
+/// Maximum binary payload size (in bytes) allowed for inline / text hex editing.
+pub const MAX_INLINE_BINARY_EDIT_BYTES: usize = 64 * 1024;
+
+/// Prefix emitted by driver fallbacks when a column value could not be decoded as human-readable text.
+pub const UNSUPPORTED_BINARY_FALLBACK_PREFIX: &str = "[binary:";
+
+/// Returns a human-readable reason if a specific cell/column should not be edited inline
+/// (even on an otherwise editable table), preventing data corruption or UI stalls.
+pub fn cell_edit_block_reason(meta: &ColumnMeta, value: &CellValue) -> Option<String> {
+    if meta.raw_type_name.eq_ignore_ascii_case("GEOMETRY") {
+        return Some(
+            "Editing GEOMETRY / Spatial columns is not yet supported (requires ST_GeomFromText/WKB)"
+                .to_string(),
+        );
+    }
+    if let CellValue::Bytes(b) = value
+        && b.len() > MAX_INLINE_BINARY_EDIT_BYTES
+    {
+        return Some(format!(
+            "Binary value is too large to edit inline ({} bytes; max {} bytes)",
+            b.len(),
+            MAX_INLINE_BINARY_EDIT_BYTES
+        ));
+    }
+    if let CellValue::Text(s) = value
+        && s.starts_with(UNSUPPORTED_BINARY_FALLBACK_PREFIX)
+    {
+        return Some(format!(
+            "Editing unsupported binary-encoded '{}' column is not yet supported",
+            meta.raw_type_name
+        ));
+    }
+    None
+}
 
 /// Why a result grid cannot be edited inline.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -556,12 +594,20 @@ pub fn format_cell_value_for_grid(
 }
 
 /// Formats raw bytes as a classic 16-byte-per-row hex dump with ASCII sidebar.
+/// Payloads larger than [`MAX_HEX_DUMP_BYTES`] are truncated with a summary footer
+/// so multi-megabyte BLOBs never stall the UI thread.
 pub fn format_hex_dump(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return "(0 bytes)".to_string();
     }
-    let mut out = String::with_capacity(bytes.len() * 4 + 64);
-    for (row_idx, chunk) in bytes.chunks(16).enumerate() {
+    let truncated = bytes.len() > MAX_HEX_DUMP_BYTES;
+    let slice = if truncated {
+        &bytes[..MAX_HEX_DUMP_BYTES]
+    } else {
+        bytes
+    };
+    let mut out = String::with_capacity(slice.len() * 4 + 96);
+    for (row_idx, chunk) in slice.chunks(16).enumerate() {
         let offset = row_idx * 16;
         let _ = write!(&mut out, "{offset:08X}  ");
         for i in 0..16 {
@@ -584,9 +630,17 @@ pub fn format_hex_dump(bytes: &[u8]) -> String {
             out.push(ch);
         }
         out.push('|');
-        if (row_idx + 1) * 16 < bytes.len() {
+        if (row_idx + 1) * 16 < slice.len() {
             out.push('\n');
         }
+    }
+    if truncated {
+        let _ = write!(
+            &mut out,
+            "\n... truncated (showing first {} of {} bytes)",
+            MAX_HEX_DUMP_BYTES,
+            bytes.len()
+        );
     }
     out
 }

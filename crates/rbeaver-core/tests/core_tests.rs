@@ -920,3 +920,72 @@ fn core_error_is_connection_lost_classification() {
         .is_connection_lost()
     );
 }
+
+#[test]
+fn mysql_sql_literal_escapes_backslashes_for_json_while_postgres_preserves_them() {
+    let json_val = CellValue::Text(CompactString::from(
+        r#"{"msg":"line1\nline2","path":"C:\\data","quote":"O'Brien"}"#,
+    ));
+
+    let mysql_lit = json_val.to_sql_literal(EngineKind::MySql);
+    assert_eq!(
+        mysql_lit,
+        r#"'{"msg":"line1\\nline2","path":"C:\\\\data","quote":"O''Brien"}'"#
+    );
+
+    let mariadb_lit = json_val.to_sql_literal(EngineKind::MariaDb);
+    assert_eq!(mariadb_lit, mysql_lit);
+
+    let pg_lit = json_val.to_sql_literal(EngineKind::PostgreSql);
+    assert_eq!(
+        pg_lit,
+        r#"'{"msg":"line1\nline2","path":"C:\\data","quote":"O''Brien"}'"#
+    );
+}
+
+#[test]
+fn hex_dump_truncates_large_binary_and_cell_edit_guard_blocks_unsafe_edits() {
+    use rbeaver_core::{
+        MAX_HEX_DUMP_BYTES, MAX_INLINE_BINARY_EDIT_BYTES, UNSUPPORTED_BINARY_FALLBACK_PREFIX,
+        cell_edit_block_reason, format_hex_dump,
+    };
+
+    let oversized = vec![0xABu8; MAX_HEX_DUMP_BYTES + 128];
+    let dump = format_hex_dump(&oversized);
+    assert!(dump.contains("... truncated (showing first"));
+    assert!(dump.contains(&(MAX_HEX_DUMP_BYTES + 128).to_string()));
+
+    // Geometry column is blocked
+    let geom_meta = ColumnMeta::simple("loc", ColumnType::Binary, "GEOMETRY");
+    assert!(
+        cell_edit_block_reason(&geom_meta, &CellValue::Bytes(Bytes::from_static(&[1, 2]))).is_some()
+    );
+
+    // Oversized BLOB/bytea is blocked, small BLOB is allowed
+    let blob_meta = ColumnMeta::simple("payload", ColumnType::Binary, "LONGBLOB");
+    assert!(
+        cell_edit_block_reason(&blob_meta, &CellValue::Bytes(Bytes::from_static(&[0xDE, 0xAD])))
+            .is_none()
+    );
+    assert!(
+        cell_edit_block_reason(
+            &blob_meta,
+            &CellValue::Bytes(Bytes::from(vec![0u8; MAX_INLINE_BINARY_EDIT_BYTES + 1]))
+        )
+        .is_some()
+    );
+
+    // Unsupported PG binary fallback text is blocked
+    let range_meta = ColumnMeta::simple("span", ColumnType::Unknown, "int4range");
+    let fallback_val = CellValue::Text(CompactString::from(format!(
+        "{UNSUPPORTED_BINARY_FALLBACK_PREFIX} int4range, 17 bytes] 0x0200"
+    )));
+    assert!(cell_edit_block_reason(&range_meta, &fallback_val).is_some());
+
+    // Normal text column is editable
+    let text_meta = ColumnMeta::simple("status", ColumnType::Text, "ENUM");
+    assert!(
+        cell_edit_block_reason(&text_meta, &CellValue::Text(CompactString::from("active")))
+            .is_none()
+    );
+}

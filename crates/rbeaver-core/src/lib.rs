@@ -37,9 +37,11 @@ pub use config::{
 };
 pub use driver::{DatabaseDriver, DatabaseSession, QueryRequest};
 pub use edit_buffer::{
-    DisplayRowRef, EditBuffer, EditSummary, EditableTarget, GridEditability, ReadOnlyReason,
-    check_grid_editability, format_cell_value_for_grid, format_hex_dump, looks_like_json,
-    parse_cell_input, parse_hex_bytes, try_pretty_json,
+    DisplayRowRef, EditBuffer, EditSummary, EditableTarget, GridEditability,
+    MAX_HEX_DUMP_BYTES, MAX_INLINE_BINARY_EDIT_BYTES, ReadOnlyReason,
+    UNSUPPORTED_BINARY_FALLBACK_PREFIX, cell_edit_block_reason, check_grid_editability,
+    format_cell_value_for_grid, format_hex_dump, looks_like_json, parse_cell_input,
+    parse_hex_bytes, try_pretty_json,
 };
 pub use error::{CoreError, CoreResult};
 pub use explain::{
