@@ -14,6 +14,7 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::theme::ActiveTheme as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
@@ -162,6 +163,8 @@ pub struct DataGridView {
     thousands_sep: bool,
     col_widths: Arc<Vec<f32>>,
     resizing_col: Option<(usize, f32, f32)>,
+    grid_h_scroll: ScrollHandle,
+    grid_v_scroll: UniformListScrollHandle,
 
     // Selection state (`selected_col == None` means entire `selected_row` is selected)
     selected_row: Option<usize>,
@@ -373,6 +376,8 @@ impl DataGridView {
             thousands_sep: true,
             col_widths,
             resizing_col: None,
+            grid_h_scroll: ScrollHandle::new(),
+            grid_v_scroll: UniformListScrollHandle::new(),
             selected_row,
             selected_col,
             edit_buffer: Arc::new(EditBuffer::new()),
@@ -1346,18 +1351,28 @@ impl DataGridView {
         let grid_entity_header = cx.entity().downgrade();
         let active_sort = self.active_sort.clone();
         let grid_id = self.grid_id;
+        let h_scroll = self.grid_h_scroll.clone();
+        let v_scroll = self.grid_v_scroll.clone();
 
         div()
-            .id(("dg-scroll-x", uuid_key(grid_id)))
+            .relative()
             .flex_1()
             .min_w_0()
+            .min_h_0()
             .h_full()
-            .overflow_x_scroll()
+            .overflow_hidden()
             .child(
-                v_flex()
-                    .w(total_width)
-                    .min_w_full()
-                    .h_full()
+                div()
+                    .id(("dg-scroll-x", uuid_key(grid_id)))
+                    .size_full()
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(&h_scroll)
+                    .child(
+                        v_flex()
+                            .w(total_width)
+                            .min_w_full()
+                            .h_full()
                     // Sticky Column Header Row
                     .child(
                         h_flex()
@@ -1816,10 +1831,42 @@ impl DataGridView {
                                     .collect()
                             },
                         )
+                        .track_scroll(&v_scroll)
                         .flex_1()
                         .size_full()
                         .into_any_element()
                     }),
+                ),
+            )
+            // Always-visible vertical scrollbar aligned below the sticky header
+            .when(row_count > 0, |wrapper| {
+                wrapper.child(
+                    div()
+                        .absolute()
+                        .top(px(HEADER_HEIGHT_PX))
+                        .bottom(px(0.0))
+                        .right(px(0.0))
+                        .w(px(12.0))
+                        .child(
+                            Scrollbar::vertical(&v_scroll)
+                                .id(("dg-v-scrollbar", uuid_key(grid_id)))
+                                .mode(ScrollbarMode::Always),
+                        ),
+                )
+            })
+            // Always-visible horizontal scrollbar pinned at the bottom of the grid viewport
+            .child(
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .bottom(px(0.0))
+                    .h(px(12.0))
+                    .child(
+                        Scrollbar::horizontal(&h_scroll)
+                            .id(("dg-h-scrollbar", uuid_key(grid_id)))
+                            .mode(ScrollbarMode::Always),
+                    ),
             )
     }
 
@@ -1863,6 +1910,7 @@ impl DataGridView {
             .h_full()
             .p(px(6.0))
             .overflow_x_scroll()
+            .restrict_scroll_to_axis()
             .child(
                 uniform_list(
                     ("dg-text-lines", uuid_key(self.grid_id)),
@@ -2205,6 +2253,7 @@ impl DataGridView {
             .px(px(6.0))
             .gap(px(4.0))
             .items_center()
+            .overflow_hidden()
             .border_t_1()
             .border_color(border)
             .bg(theme.sidebar)
@@ -2453,6 +2502,8 @@ impl DataGridView {
             .child(
                 h_flex()
                     .ml_auto()
+                    .min_w_0()
+                    .overflow_hidden()
                     .items_center()
                     .gap(px(6.0))
                     .when(is_loading, |r| {
@@ -2510,6 +2561,8 @@ impl Render for DataGridView {
 
         let theme = cx.theme();
         let bg = theme.background;
+        let border = theme.border;
+        let sidebar = theme.sidebar;
         let accent = hsla(0.58, 0.78, 0.56, 1.0);
         let danger = hsla(0.0, 0.78, 0.56, 1.0);
         let err_msg = self.last_error.clone();
@@ -2619,6 +2672,7 @@ impl Render for DataGridView {
                     .flex_1()
                     .min_h_0()
                     .size_full()
+                    .overflow_hidden()
                     .child(self.render_mode_switcher(cx))
                     .child(body)
                     .when(inspector_open, |row| {
@@ -2646,7 +2700,33 @@ impl Render for DataGridView {
                                 .w(px(inspector_width))
                                 .h_full()
                                 .flex_shrink_0()
+                                .overflow_hidden()
                                 .child(self.inspector_view.clone()),
+                        )
+                    })
+                    .when(!inspector_open, |row| {
+                        row.child(
+                            v_flex()
+                                .w(px(26.0))
+                                .h_full()
+                                .flex_shrink_0()
+                                .py(px(4.0))
+                                .items_center()
+                                .border_l_1()
+                                .border_color(border)
+                                .bg(sidebar)
+                                .child(
+                                    Button::new(("dg-inspector-expand", uuid_key(self.grid_id)))
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(Icon::new(LucideIcon::PanelRightOpen).xsmall())
+                                        .tooltip("Expand Value Panel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.inspector_open = true;
+                                            this.inspector_needs_sync = true;
+                                            cx.notify();
+                                        })),
+                                ),
                         )
                     }),
             )

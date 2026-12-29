@@ -415,64 +415,75 @@ impl Render for ValueInspectorView {
 
         v_flex()
             .size_full()
+            .overflow_hidden()
             .bg(theme.background)
             .border_l_1()
             .border_color(border)
-            // Top Header: Title + Column Metadata + Close
+            // Top Header: Title + Column Metadata + Collapse
             .child(
                 h_flex()
                     .h(px(30.0))
                     .px(px(8.0))
                     .gap(px(6.0))
                     .items_center()
+                    .overflow_hidden()
                     .border_b_1()
                     .border_color(border)
                     .bg(theme.sidebar)
-                    .child(Label::new("Value").text_xs().font_semibold())
-                    .when_some(header_info.as_ref(), |row, info| {
-                        row.child(Label::new("•").text_xs().text_color(muted))
-                            .when(info.2, |r| {
-                                r.child(
-                                    Icon::new(LucideIcon::Key)
-                                        .xsmall()
-                                        .text_color(hsla(0.12, 0.85, 0.55, 1.0)),
-                                )
-                            })
-                            .child(
-                                Label::new(info.0.clone())
-                                    .text_xs()
-                                    .font_medium()
-                                    .truncate(),
-                            )
-                            .child(
-                                Label::new(info.1.clone())
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .truncate(),
-                            )
-                            .when(info.4, |r| {
-                                r.child(
-                                    div()
-                                        .px(px(4.0))
-                                        .py(px(1.0))
-                                        .rounded(px(3.0))
-                                        .bg(warn.opacity(0.18))
-                                        .child(
-                                            Label::new("MODIFIED")
-                                                .text_xs()
-                                                .font_semibold()
-                                                .text_color(warn),
-                                        ),
-                                )
-                            })
-                    })
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(6.0))
+                            .items_center()
+                            .overflow_hidden()
+                            .child(Label::new("Value").text_xs().font_semibold().flex_shrink_0())
+                            .when_some(header_info.as_ref(), |row, info| {
+                                row.child(Label::new("•").text_xs().text_color(muted).flex_shrink_0())
+                                    .when(info.2, |r| {
+                                        r.child(
+                                            Icon::new(LucideIcon::Key)
+                                                .xsmall()
+                                                .text_color(hsla(0.12, 0.85, 0.55, 1.0)),
+                                        )
+                                    })
+                                    .child(
+                                        Label::new(info.0.clone())
+                                            .text_xs()
+                                            .font_medium()
+                                            .truncate(),
+                                    )
+                                    .child(
+                                        Label::new(info.1.clone())
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .truncate(),
+                                    )
+                                    .when(info.4, |r| {
+                                        r.child(
+                                            div()
+                                                .px(px(4.0))
+                                                .py(px(1.0))
+                                                .flex_shrink_0()
+                                                .rounded(px(3.0))
+                                                .bg(warn.opacity(0.18))
+                                                .child(
+                                                    Label::new("MODIFIED")
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .text_color(warn),
+                                                ),
+                                        )
+                                    })
+                            }),
+                    )
                     .child(
                         Button::new(("vi-close", pid))
-                            .ml_auto()
+                            .flex_shrink_0()
                             .xsmall()
                             .ghost()
-                            .icon(Icon::new(LucideIcon::X).xsmall())
-                            .tooltip("Hide Value Panel")
+                            .icon(Icon::new(LucideIcon::PanelRightClose).xsmall())
+                            .tooltip("Collapse Value Panel")
                             .on_click(cx.listener(|_, _, _, cx| {
                                 cx.emit(ValueInspectorEvent::ClosePanel);
                             })),
@@ -485,6 +496,8 @@ impl Render for ValueInspectorView {
                     .px(px(6.0))
                     .gap(px(4.0))
                     .items_center()
+                    .min_w_0()
+                    .overflow_hidden()
                     .border_b_1()
                     .border_color(border)
                     .bg(theme.sidebar.opacity(0.65))
