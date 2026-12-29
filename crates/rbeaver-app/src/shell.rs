@@ -852,18 +852,10 @@ impl Render for RBeaverShell {
         let bg = theme.background;
         let fg = theme.foreground;
 
-        // Top 3px environment accent strip (Crimson for Production, Amber for Staging, etc.)
-        let env_accent_bar = self
-            .app_state
-            .read(cx)
-            .active_connection()
-            .map(|c| div().h(px(3.0)).w_full().bg(env_tag_color(c.env_tag)));
-
         v_flex()
             .size_full()
             .bg(bg)
             .text_color(fg)
-            .children(env_accent_bar)
             .child(self.render_toolbar(cx))
             .child(div().flex_1().min_h_0().size_full().child(self.dock_area.clone()))
             .child(self.render_status_bar(cx))

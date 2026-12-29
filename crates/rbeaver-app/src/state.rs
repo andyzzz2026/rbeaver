@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use crate::pipeline::{
     OperationTracker, PipelineEvent, ReconnectCoordinator, RetryPolicy, adaptive_timer_interval,
-    run_db_op,
+    run_db_op_in_state,
 };
 use crate::sql_editor::SqlEditorPanel;
 use crate::tokio_bridge::TokioBridge;
@@ -653,13 +653,12 @@ impl AppState {
 
     /// Switches the active database/schema for a connected (or auto-reconnected) session.
     pub fn set_active_database(&mut self, id: Uuid, database: String, cx: &mut Context<Self>) {
-        let app_state = cx.entity();
         let db_clone = database.clone();
         let coordinator = self.pipeline_coordinator.clone();
         self.set_status(format!("Switching active database to '{database}'..."), cx);
 
-        let (_cancel, rx) = run_db_op(
-            &app_state,
+        let (_cancel, rx) = run_db_op_in_state(
+            self,
             id,
             "Switching database...",
             None,
@@ -791,9 +790,8 @@ impl AppState {
 
     /// Toggles auto-commit mode on the active session.
     pub fn set_auto_commit(&mut self, id: Uuid, enabled: bool, cx: &mut Context<Self>) {
-        let app_state = cx.entity();
-        let (_cancel, rx) = run_db_op(
-            &app_state,
+        let (_cancel, rx) = run_db_op_in_state(
+            self,
             id,
             "Updating transaction mode...",
             None,
@@ -846,9 +844,8 @@ impl AppState {
         then: Option<PendingTxnAction>,
         cx: &mut Context<Self>,
     ) {
-        let app_state = cx.entity();
-        let (_cancel, rx) = run_db_op(
-            &app_state,
+        let (_cancel, rx) = run_db_op_in_state(
+            self,
             id,
             "Committing transaction...",
             None,
@@ -901,9 +898,8 @@ impl AppState {
         then: Option<PendingTxnAction>,
         cx: &mut Context<Self>,
     ) {
-        let app_state = cx.entity();
-        let (_cancel, rx) = run_db_op(
-            &app_state,
+        let (_cancel, rx) = run_db_op_in_state(
+            self,
             id,
             "Rolling back transaction...",
             None,

@@ -456,23 +456,50 @@ where
     F: Fn(Arc<dyn DatabaseSession>, CancellationToken) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = CoreResult<T>> + Send + 'static,
 {
+    app_state.update(cx, |state, cx| {
+        run_db_op_in_state(
+            state,
+            conn_id,
+            label,
+            target_db,
+            retry_policy,
+            external_cancel,
+            op,
+            cx,
+        )
+    })
+}
+
+/// Same as [`run_db_op`], but for callers that already hold `&mut AppState`
+/// (avoiding GPUI's `double_lease_panic` when calling from inside an `AppState` update).
+pub fn run_db_op_in_state<T, F, Fut>(
+    state: &mut AppState,
+    conn_id: Uuid,
+    label: impl Into<SharedString>,
+    target_db: Option<String>,
+    retry_policy: RetryPolicy,
+    external_cancel: Option<CancellationToken>,
+    op: F,
+    cx: &mut Context<AppState>,
+) -> (CancellationToken, oneshot::Receiver<(CoreResult<T>, Duration)>)
+where
+    T: Send + 'static,
+    F: Fn(Arc<dyn DatabaseSession>, CancellationToken) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = CoreResult<T>> + Send + 'static,
+{
     let op_label: SharedString = label.into();
     let cancel = external_cancel.unwrap_or_default();
 
-    let (op_id, coordinator, config_opt, has_uncommitted_txn, initial_session_snapshot) =
-        app_state.update(cx, |state, cx| {
-            let op_id = state.register_operation(conn_id, op_label.clone(), cancel.clone(), cx);
-            let coordinator = state.pipeline_coordinator.clone();
-            let config = state.find_connection(conn_id).cloned();
-            let (has_uncommitted, snapshot) = match state.sessions.get(&conn_id) {
-                Some(active) => (
-                    active.txn.has_uncommitted(),
-                    Some((active.session.clone(), active.active_database.clone())),
-                ),
-                None => (false, None),
-            };
-            (op_id, coordinator, config, has_uncommitted, snapshot)
-        });
+    let op_id = state.register_operation(conn_id, op_label.clone(), cancel.clone(), cx);
+    let coordinator = state.pipeline_coordinator.clone();
+    let config_opt = state.find_connection(conn_id).cloned();
+    let (has_uncommitted_txn, initial_session_snapshot) = match state.sessions.get(&conn_id) {
+        Some(active) => (
+            active.txn.has_uncommitted(),
+            Some((active.session.clone(), active.active_database.clone())),
+        ),
+        None => (false, None),
+    };
 
     let cancel_bg = cancel.clone();
     let rx = TokioBridge::spawn(async move {
