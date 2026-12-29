@@ -31,7 +31,7 @@
 </p>
 
 <p>
-  <sub>Chỉ 1 file <code>.exe</code> độc lập • Không JVM, không Electron • <a href="https://github.com/andyzzz2026/rbeaver/releases">Xem tất cả bản phát hành (Releases)</a></sub>
+  <sub>Chỉ 1 file <code>.exe</code> độc lập • Không JVM, không Electron • <a href="https://github.com/andyzzz2026/rbeaver/releases">Download</a></sub>
 </p>
 
 </div>

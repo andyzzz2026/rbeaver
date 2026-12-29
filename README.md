@@ -31,7 +31,7 @@
 </p>
 
 <p>
-  <sub>Single self-contained native binary • Zero JVM or Electron runtime • <a href="https://github.com/andyzzz2026/rbeaver/releases">View Releases</a></sub>
+  <sub>Single self-contained native binary • Zero JVM or Electron runtime • <a href="https://github.com/andyzzz2026/rbeaver/releases">Download</a></sub>
 </p>
 
 </div>
