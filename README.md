@@ -13,21 +13,8 @@
 <p>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64)-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Platform: Windows 10/11 (x64)" />
   <img src="https://img.shields.io/badge/Language-Rust%202024-DEA584?style=flat-square&logo=rust&logoColor=black" alt="Language: Rust 2024" />
-  <img src="https://img.shields.io/badge/UI-GPUI%20(DirectX%2011)-6C5CE7?style=flat-square" alt="UI: GPUI (DirectX 11)" />
-  <img src="https://img.shields.io/badge/Binary%20Size-~33.5%20MB-22B8E6?style=flat-square" alt="Binary Size: ~33.5 MB" />
-  <img src="https://img.shields.io/badge/Idle%20RAM-~66%20MB-2ECC71?style=flat-square" alt="Idle RAM: ~66 MB" />
   <img src="https://img.shields.io/badge/Databases-MySQL%20%7C%20MariaDB%20%7C%20PostgreSQL-E67E22?style=flat-square" alt="Databases: MySQL | MariaDB | PostgreSQL" />
   <img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-34495E?style=flat-square" alt="License: MIT / Apache-2.0" />
-</p>
-
-<p>
-  <a href="#quick-start">
-    <img src="https://img.shields.io/badge/Quick%20Start-Get%20Started-22B8E6?style=for-the-badge" alt="Quick Start" />
-  </a>
-  &nbsp;&nbsp;
-  <a href="#build-from-source">
-    <img src="https://img.shields.io/badge/Build%20from%20Source-Rust%202024-2ECC71?style=for-the-badge&logo=rust&logoColor=white" alt="Build from Source" />
-  </a>
 </p>
 
 <p>
@@ -44,26 +31,6 @@
 
 Instead of bundling a JVM, Eclipse RCP, or Electron/WebView runtime, RBeaver compiles down to a single native executable with pure-Rust database drivers, columnar result buffers, and immediate RAII memory cleanup. It is designed for developers who want DBeaver-like ergonomics with instant startup and a fraction of the RAM footprint — while keeping the scope focused and intentionally lighter than full-featured enterprise tools.
 
-### Key Features
-
-- **Built-in Pure-Rust Drivers & SSH Tunneling**: Connects natively to **MySQL**, **MariaDB**, and **PostgreSQL** (`mysql_async`, `tokio-postgres`, `rustls`) with built-in pure-Rust **SSH Tunneling** (`russh`, password & private key auth) — no JDBC downloads or external runtimes required.
-- **Zero UI Thread Blocking**: All database queries, TLS handshakes, SSH tunnels, and local SQLite I/O run on a dedicated background Tokio runtime (`TokioBridge`) with server-side query cancellation (`KILL QUERY` / `CancelToken`).
-- **Multi-Tab SQL Editor & Context-Aware IntelliSense**:
-  - Clause-aware SQL auto-suggestion (`Ctrl+Space` and `.` trigger) with smart case preservation and single-match instant completion.
-  - Scope & forward-alias resolution across `FROM`, `JOIN`, CTEs (`WITH`), and subqueries (e.g., typing `u.` before `FROM users u` still suggests columns of `users`).
-  - Lazy, memory-bounded LRU metadata catalog cache shared between the SQL Editor and Data Grid Filter Bar.
-- **Memory-Optimized Virtualized Data Grid**:
-  - Stores query results in compact columnar buffers (`ColumnBuffer` with typed `Vec` and `CompactString`) instead of `Vec<Vec<String>>`.
-  - Default **200-row** streaming pagination to prevent accidental OOM on huge tables.
-  - Server-side column sorting, SQL filter bar, **Value Inspector** side panel, data export, and inline cell editing.
-- **Production Safety First**:
-  - Per-connection **Read-Only** guard and **Environment Tags** (`Local`, `Dev`, `Staging`, `Production`).
-  - Mandatory **SQL Preview** dialog before executing any grid edit (`UPDATE`/`INSERT`/`DELETE`) or schema change (`ALTER TABLE`/`CREATE INDEX`).
-  - Passwords and SSH credentials are stored exclusively in the **OS Keyring** (Windows Credential Manager), never as plaintext in SQLite.
-- **Visual Table Detail Designer & Transactions**: Inspect database objects, edit columns/indexes with DDL SQL Preview, run **Explain Plan**, and control transactions (`Auto-Commit`, `Commit`, `Rollback`).
-- **Extensible External Driver Architecture**: Includes a JSON-RPC external driver foundation ([`docs/EXTERNAL_DRIVERS.md`](docs/EXTERNAL_DRIVERS.md)) for future out-of-process drivers (**MSSQL**, **Oracle**, **ClickHouse**, **DuckDB**) without bloating the core binary.
-
----
 
 ## Benchmarks vs DBeaver
 
