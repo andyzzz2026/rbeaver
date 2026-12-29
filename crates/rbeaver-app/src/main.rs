@@ -4,6 +4,7 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+mod about_dialog;
 mod completion_provider;
 mod connection_dialog;
 mod data_grid;

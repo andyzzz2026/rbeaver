@@ -13,6 +13,7 @@ use gpui_kit::component::dock::{
 };
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_kit::component::theme::ActiveTheme as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
@@ -38,6 +39,9 @@ pub struct RBeaverShell {
     app_state: Entity<AppState>,
     dock_area: Entity<DockArea>,
     _dock_skin: Rc<DockSkin>,
+    db_select_state: Entity<SelectState<SearchableVec<SharedString>>>,
+    last_db_items: Vec<SharedString>,
+    last_selected_db: Option<SharedString>,
     sql_tab_counter: usize,
     timezone_label: SharedString,
     open_table_tabs: HashMap<(Uuid, String, String), WeakEntity<TableDesignerPanel>>,
@@ -74,12 +78,44 @@ impl RBeaverShell {
             );
         });
 
+        let db_select_state = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(Vec::<SharedString>::new()), None, window, cx)
+                .searchable(true)
+        });
+
         let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe(
+            &db_select_state,
+            |this, _, event: &SelectEvent<SearchableVec<SharedString>>, cx| {
+                let SelectEvent::Confirm(Some(db_name)) = event else {
+                    return;
+                };
+                let st = this.app_state.clone();
+                let Some(cid) = st.read(cx).active_connection_id else {
+                    return;
+                };
+                let current_db = st
+                    .read(cx)
+                    .sessions
+                    .get(&cid)
+                    .and_then(|s| s.active_database.clone());
+                if current_db.as_deref() != Some(db_name.as_ref()) {
+                    let db = db_name.to_string();
+                    this.last_selected_db = Some(db_name.clone());
+                    st.update(cx, |s, cx| s.set_active_database(cid, db, cx));
+                }
+            },
+        ));
         subscriptions.push(cx.observe(&app_state, |_, _, cx| cx.notify()));
         subscriptions.push(cx.subscribe_in(
             &app_state,
             window,
             |this, _, event: &AppStateEvent, window, cx| match event {
+                AppStateEvent::SessionConnected { .. }
+                | AppStateEvent::SessionDisconnected(_)
+                | AppStateEvent::ActiveSelectionChanged => {
+                    this.sync_db_select(window, cx);
+                }
                 AppStateEvent::OpenConnectionDialog(mode) => {
                     ConnectionDialogView::open(this.app_state.clone(), mode.clone(), window, cx);
                 }
@@ -181,11 +217,48 @@ impl RBeaverShell {
             app_state,
             dock_area,
             _dock_skin: dock_skin,
+            db_select_state,
+            last_db_items: Vec::new(),
+            last_selected_db: None,
             sql_tab_counter: 0,
             timezone_label: local_timezone_label().into(),
             open_table_tabs: HashMap::new(),
             open_db_viewer_tabs: HashMap::new(),
             _subscriptions: subscriptions,
+        }
+    }
+
+    fn sync_db_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (items, selected): (Vec<SharedString>, Option<SharedString>) = {
+            let st = self.app_state.read(cx);
+            if let Some(session) = st.active_session() {
+                (
+                    session
+                        .databases
+                        .iter()
+                        .map(|d| SharedString::from(d.name.clone()))
+                        .collect(),
+                    session.active_database.clone().map(SharedString::from),
+                )
+            } else {
+                (Vec::new(), None)
+            }
+        };
+
+        let items_changed = items != self.last_db_items;
+        if items_changed {
+            self.last_db_items = items.clone();
+            self.db_select_state.update(cx, |sel, cx| {
+                sel.set_items(SearchableVec::new(items), window, cx);
+            });
+        }
+
+        if items_changed || selected != self.last_selected_db {
+            self.last_selected_db = selected.clone();
+            self.db_select_state.update(cx, |sel, cx| match selected {
+                Some(ref db) => sel.set_selected_value(db, window, cx),
+                None => sel.set_selected_index(None, window, cx),
+            });
         }
     }
 
@@ -489,7 +562,6 @@ impl RBeaverShell {
         };
 
         let app_state_for_conn_menu = self.app_state.clone();
-        let app_state_for_db_menu = self.app_state.clone();
         let dock_area = self.dock_area.clone();
 
         let env_badge = active_conn.as_ref().map(|c| {
@@ -598,41 +670,23 @@ impl RBeaverShell {
                         menu
                     }),
             )
-            // Active Database / Schema dropdown
+            // Active Database / Schema dropdown (searchable)
             .child(
-                Button::new("tb-active-db")
+                Select::new(&self.db_select_state)
                     .small()
                     .disabled(!is_connected)
                     .icon(Icon::new(LucideIcon::Database).small())
-                    .label(active_db_label)
-                    .dropdown_menu(move |mut menu: PopupMenu, _window, cx| {
-                        let st = app_state_for_db_menu.clone();
-                        let Some(cid) = st.read(cx).active_connection_id else {
-                            return menu;
-                        };
-                        let (dbs, current_db) = match st.read(cx).sessions.get(&cid) {
-                            Some(s) => (s.databases.clone(), s.active_database.clone()),
-                            None => (Vec::new(), None),
-                        };
-                        if dbs.is_empty() {
-                            menu = menu.label("No databases loaded");
-                        } else {
-                            for db in dbs {
-                                let db_name = db.name.clone();
-                                let is_cur = current_db.as_deref() == Some(db_name.as_str());
-                                let st_click = st.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(db_name.clone())
-                                        .checked(is_cur)
-                                        .on_click(move |_, _, cx| {
-                                            st_click.update(cx, |s, cx| {
-                                                s.set_active_database(cid, db_name.clone(), cx);
-                                            });
-                                        }),
-                                );
-                            }
-                        }
-                        menu
+                    .placeholder(active_db_label)
+                    .search_placeholder("Filter database...")
+                    .highlight_matches(true)
+                    .menu_width(px(240.0))
+                    .menu_max_h(px(320.0))
+                    .empty(|_, _| {
+                        div()
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .text_xs()
+                            .child("No matching databases")
                     }),
             )
             .child(div().w(px(1.0)).h(px(18.0)).bg(border).mx(px(4.0)))
@@ -835,12 +889,19 @@ impl RBeaverShell {
                             .child(Label::new(self.timezone_label.clone()).text_xs()),
                     )
                     .child(
-                        Label::new(format!(
-                            "{} v{}",
-                            rbeaver_storage::APP_NAME,
-                            env!("CARGO_PKG_VERSION")
-                        ))
-                        .text_xs(),
+                        div()
+                            .id("sb-about")
+                            .cursor_pointer()
+                            .text_xs()
+                            .hover(|s| s.text_color(theme.foreground).underline())
+                            .child(format!(
+                                "{} v{}",
+                                rbeaver_storage::APP_NAME,
+                                env!("CARGO_PKG_VERSION")
+                            ))
+                            .on_click(|_, window, cx| {
+                                crate::about_dialog::open(window, cx);
+                            }),
                     ),
             )
     }

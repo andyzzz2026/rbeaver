@@ -20,6 +20,7 @@ use gpui_kit::component::input::{
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
+use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::theme::ActiveTheme as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
@@ -230,6 +231,9 @@ pub struct SqlEditorPanel {
     created_at: DateTime<Utc>,
     connection_id: Option<Uuid>,
     database: Option<String>,
+    db_select_state: Entity<SelectState<SearchableVec<SharedString>>>,
+    last_db_items: Vec<SharedString>,
+    last_selected_db: Option<SharedString>,
     dirty: bool,
     save_revision: u64,
     last_saved_label: Option<SharedString>,
@@ -426,7 +430,28 @@ impl SqlEditorPanel {
             InputState::new(window, cx).placeholder("Filter query history...")
         });
 
+        let db_select_state = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(Vec::<SharedString>::new()), None, window, cx)
+                .searchable(true)
+        });
+
         let mut subscriptions = Vec::new();
+
+        subscriptions.push(cx.subscribe(
+            &db_select_state,
+            |this, _, event: &SelectEvent<SearchableVec<SharedString>>, cx| {
+                let SelectEvent::Confirm(Some(db_name)) = event else {
+                    return;
+                };
+                if this.database.as_deref() != Some(db_name.as_ref()) {
+                    this.database = Some(db_name.to_string());
+                    this.last_selected_db = Some(db_name.clone());
+                    this.sync_completion_binding(cx);
+                    this.persist_script_now(cx);
+                    cx.notify();
+                }
+            },
+        ));
 
         // Watch editor changes (debounced auto-save + Ctrl+Enter / Ctrl+Shift+Enter)
         subscriptions.push(cx.subscribe_in(
@@ -458,9 +483,10 @@ impl SqlEditorPanel {
         ));
 
         // Stay in sync with AppState connection/session events
-        subscriptions.push(cx.subscribe(
+        subscriptions.push(cx.subscribe_in(
             &app_state,
-            |this, _, event: &AppStateEvent, cx| match event {
+            window,
+            |this, _, event: &AppStateEvent, window, cx| match event {
                 AppStateEvent::ConnectionsChanged
                 | AppStateEvent::SessionConnected { .. }
                 | AppStateEvent::SessionDisconnected(_)
@@ -476,6 +502,7 @@ impl SqlEditorPanel {
                     {
                         this.database = Some(db);
                     }
+                    this.sync_db_select(window, cx);
                     this.sync_completion_binding(cx);
                     cx.notify();
                 }
@@ -483,7 +510,7 @@ impl SqlEditorPanel {
             },
         ));
 
-        Self {
+        let mut panel = Self {
             app_state,
             focus_handle: cx.focus_handle(),
             script_id: script.id,
@@ -491,6 +518,9 @@ impl SqlEditorPanel {
             created_at: script.created_at,
             connection_id: script.connection_id,
             database: script.database_name,
+            db_select_state,
+            last_db_items: Vec::new(),
+            last_selected_db: None,
             dirty: false,
             save_revision: 0,
             last_saved_label: None,
@@ -510,6 +540,43 @@ impl SqlEditorPanel {
             history_search_input,
             history_entries: Vec::new(),
             _subscriptions: subscriptions,
+        };
+        panel.sync_db_select(window, cx);
+        panel
+    }
+
+    fn sync_db_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items: Vec<SharedString> = match self.connection_id {
+            Some(cid) => self
+                .app_state
+                .read(cx)
+                .sessions
+                .get(&cid)
+                .map(|s| {
+                    s.databases
+                        .iter()
+                        .map(|d| SharedString::from(d.name.clone()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let selected: Option<SharedString> = self.database.clone().map(SharedString::from);
+
+        let items_changed = items != self.last_db_items;
+        if items_changed {
+            self.last_db_items = items.clone();
+            self.db_select_state.update(cx, |sel, cx| {
+                sel.set_items(SearchableVec::new(items), window, cx);
+            });
+        }
+
+        if items_changed || selected != self.last_selected_db {
+            self.last_selected_db = selected.clone();
+            self.db_select_state.update(cx, |sel, cx| match selected {
+                Some(ref db) => sel.set_selected_value(db, window, cx),
+                None => sel.set_selected_index(None, window, cx),
+            });
         }
     }
 
@@ -1673,11 +1740,8 @@ impl SqlEditorPanel {
         });
 
         let app_state_for_conn = self.app_state.clone();
-        let app_state_for_db = self.app_state.clone();
         let panel_entity_conn = cx.entity().downgrade();
-        let panel_entity_db = cx.entity().downgrade();
         let current_conn_id = self.connection_id;
-        let current_db = self.database.clone();
 
         let is_prod = bound_conn
             .as_ref()
@@ -1724,7 +1788,7 @@ impl SqlEditorPanel {
                                 menu = menu.item(
                                     PopupMenuItem::new(label)
                                         .checked(is_cur)
-                                        .on_click(move |_, _, cx| {
+                                        .on_click(move |_, window, cx| {
                                             if !st.read(cx).is_connected(cid) {
                                                 st.update(cx, |s, cx| s.connect(cid, cx));
                                             }
@@ -1741,6 +1805,7 @@ impl SqlEditorPanel {
                                             let _ = pe.update(cx, |panel, cx| {
                                                 panel.connection_id = Some(cid);
                                                 panel.database = default_db;
+                                                panel.sync_db_select(window, cx);
                                                 panel.sync_completion_binding(cx);
                                                 panel.persist_script_now(cx);
                                                 cx.notify();
@@ -1752,46 +1817,24 @@ impl SqlEditorPanel {
                         menu
                     }),
             )
-            // Per-tab database selector
+            // Per-tab database selector (searchable)
             .child(
-                Button::new(("sql-tab-db", uuid_key(self.script_id)))
+                Select::new(&self.db_select_state)
                     .xsmall()
-                    .ghost()
+                    .appearance(false)
                     .disabled(!is_connected)
                     .icon(Icon::new(LucideIcon::Database).xsmall())
-                    .label(db_label)
-                    .dropdown_menu(move |mut menu: PopupMenu, _window, cx| {
-                        let Some(cid) = current_conn_id else {
-                            return menu.label("Select a connection first");
-                        };
-                        let dbs = app_state_for_db
-                            .read(cx)
-                            .sessions
-                            .get(&cid)
-                            .map(|s| s.databases.clone())
-                            .unwrap_or_default();
-                        if dbs.is_empty() {
-                            menu = menu.label("No databases loaded");
-                        } else {
-                            for db in dbs {
-                                let db_name = db.name.clone();
-                                let is_cur = current_db.as_deref() == Some(db_name.as_str());
-                                let pe = panel_entity_db.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(db_name.clone())
-                                        .checked(is_cur)
-                                        .on_click(move |_, _, cx| {
-                                            let _ = pe.update(cx, |panel, cx| {
-                                                panel.database = Some(db_name.clone());
-                                                panel.sync_completion_binding(cx);
-                                                panel.persist_script_now(cx);
-                                                cx.notify();
-                                            });
-                                        }),
-                                );
-                            }
-                        }
-                        menu
+                    .placeholder(db_label)
+                    .search_placeholder("Filter database...")
+                    .highlight_matches(true)
+                    .menu_width(px(240.0))
+                    .menu_max_h(px(320.0))
+                    .empty(|_, _| {
+                        div()
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .text_xs()
+                            .child("No matching databases")
                     }),
             )
             .children(ro_badge)

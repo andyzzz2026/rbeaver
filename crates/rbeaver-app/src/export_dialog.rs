@@ -476,6 +476,8 @@ impl Render for ExportDialogView {
                 ExportStatus::Idle => None,
                 ExportStatus::Running => Some(
                     h_flex()
+                        .w_full()
+                        .overflow_hidden()
                         .items_center()
                         .gap(px(8.0))
                         .px(px(10.0))
@@ -491,7 +493,9 @@ impl Render for ExportDialogView {
                     let ok = hsla(0.38, 0.72, 0.48, 1.0);
                     Some(
                         h_flex()
-                            .items_center()
+                            .w_full()
+                            .overflow_hidden()
+                            .items_start()
                             .gap(px(8.0))
                             .px(px(10.0))
                             .py(px(6.0))
@@ -499,8 +503,23 @@ impl Render for ExportDialogView {
                             .border_1()
                             .border_color(ok.opacity(0.6))
                             .bg(ok.opacity(0.12))
-                            .child(Icon::new(LucideIcon::CircleCheck).small().text_color(ok))
-                            .child(Label::new(msg.clone()).text_xs().text_color(ok))
+                            .child(
+                                Icon::new(LucideIcon::CircleCheck)
+                                    .small()
+                                    .text_color(ok)
+                                    .flex_shrink_0()
+                                    .mt(px(2.0)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_xs()
+                                    .text_color(ok)
+                                    .whitespace_normal()
+                                    .child(msg.clone()),
+                            )
                             .into_any_element(),
                     )
                 }
@@ -508,7 +527,9 @@ impl Render for ExportDialogView {
                     let danger = hsla(0.0, 0.78, 0.56, 1.0);
                     Some(
                         h_flex()
-                            .items_center()
+                            .w_full()
+                            .overflow_hidden()
+                            .items_start()
                             .gap(px(8.0))
                             .px(px(10.0))
                             .py(px(6.0))
@@ -516,8 +537,23 @@ impl Render for ExportDialogView {
                             .border_1()
                             .border_color(danger.opacity(0.6))
                             .bg(danger.opacity(0.12))
-                            .child(Icon::new(LucideIcon::CircleAlert).small().text_color(danger))
-                            .child(Label::new(err.clone()).text_xs().text_color(danger))
+                            .child(
+                                Icon::new(LucideIcon::CircleAlert)
+                                    .small()
+                                    .text_color(danger)
+                                    .flex_shrink_0()
+                                    .mt(px(2.0)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_xs()
+                                    .text_color(danger)
+                                    .whitespace_normal()
+                                    .child(err.clone()),
+                            )
                             .into_any_element(),
                     )
                 }

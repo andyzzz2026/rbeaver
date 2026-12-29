@@ -71,6 +71,10 @@ icon_assets!(
     ]
 );
 
+/// Asset path for the embedded full-color RBeaver application icon.
+pub const APP_ICON_PATH: &str = "rbeaver.svg";
+const APP_ICON_SVG: &[u8] = include_bytes!("../../assets/rbeaver.svg");
+
 /// Combined asset source serving RBeaver's selected Lucide icons with fallback
 /// to `gpui_kit::assets::Assets` for internal `gpui-component` icons.
 #[derive(Clone, Copy, Debug, Default)]
@@ -78,6 +82,9 @@ pub struct RBeaverAssets;
 
 impl AssetSource for RBeaverAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == APP_ICON_PATH {
+            return Ok(Some(Cow::Borrowed(APP_ICON_SVG)));
+        }
         if let Some(bytes) = ExtraIcons.load(path)? {
             return Ok(Some(bytes));
         }
@@ -90,6 +97,10 @@ impl AssetSource for RBeaverAssets {
             if !items.contains(&extra) {
                 items.push(extra);
             }
+        }
+        let app_icon = SharedString::from(APP_ICON_PATH);
+        if path.is_empty() && !items.contains(&app_icon) {
+            items.push(app_icon);
         }
         Ok(items)
     }
