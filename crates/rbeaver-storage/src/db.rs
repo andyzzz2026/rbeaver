@@ -9,7 +9,7 @@ use crate::error::{StorageError, StorageResult};
 use crate::models::{QueryHistoryEntry, SavedScript};
 use crate::{APP_NAME, APP_ORGANIZATION, APP_QUALIFIER};
 
-const CURRENT_SCHEMA_VERSION: i64 = 1;
+const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 /// Returns the default OS-appropriate SQLite database path for RBeaver.
 pub fn default_db_path() -> StorageResult<PathBuf> {
@@ -119,6 +119,20 @@ impl LocalStore {
 
                 CREATE INDEX IF NOT EXISTS idx_saved_scripts_updated_at
                     ON saved_scripts (updated_at DESC);",
+            )?;
+
+            self.conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                params![1i64, Utc::now().to_rfc3339()],
+            )?;
+        }
+
+        if current_version < 2 {
+            self.conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS app_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );",
             )?;
 
             self.conn.execute(
@@ -370,6 +384,31 @@ impl LocalStore {
             params![id.to_string()],
         )?;
         Ok(affected > 0)
+    }
+
+    // -------------------------------------------------------------------------
+    // App Settings Key-Value Store
+    // -------------------------------------------------------------------------
+
+    pub fn get_setting(&self, key: &str) -> StorageResult<Option<String>> {
+        let value: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(value)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> StorageResult<()> {
+        self.conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
     }
 }
 

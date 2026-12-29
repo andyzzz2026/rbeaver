@@ -27,6 +27,7 @@ use crate::state::{
     env_tag_color,
 };
 use crate::tokio_bridge::TokioBridge;
+use crate::ui::theme::UiTokens;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DialogTab {
@@ -779,9 +780,10 @@ impl ConnectionDialogView {
             EnvironmentTag::Production,
         ];
 
+        let is_dark = cx.theme().is_dark();
         let tag_selector = h_flex().gap(px(6.0)).children(tags.into_iter().map(|tag| {
             let selected = self.env_tag == tag;
-            let color = env_tag_color(tag);
+            let color = env_tag_color(tag, is_dark);
             let mut btn = Button::new(SharedString::from(format!("env-tag-{}", env_tag_badge(tag))))
                 .small()
                 .label(tag.display_name())
@@ -827,7 +829,10 @@ impl ConnectionDialogView {
     }
 
     fn render_feedback(&self, cx: &App) -> Option<AnyElement> {
-        let border = cx.theme().border;
+        let theme = cx.theme();
+        let border = theme.border;
+        let danger = UiTokens::danger_red(theme);
+        let ok = UiTokens::ok_green(theme);
         if let Some(err) = &self.validation_error {
             return Some(
                 h_flex()
@@ -837,17 +842,17 @@ impl ConnectionDialogView {
                     .py(px(6.0))
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(hsla(0.0, 0.75, 0.50, 0.5))
-                    .bg(hsla(0.0, 0.75, 0.50, 0.12))
+                    .border_color(danger.opacity(0.5))
+                    .bg(danger.opacity(0.10))
                     .child(
                         Icon::new(LucideIcon::CircleAlert)
                             .small()
-                            .text_color(hsla(0.0, 0.80, 0.62, 1.0)),
+                            .text_color(danger),
                     )
                     .child(
                         Label::new(err.clone())
                             .text_xs()
-                            .text_color(hsla(0.0, 0.85, 0.75, 1.0)),
+                            .text_color(danger),
                     )
                     .into_any_element(),
             );
@@ -879,12 +884,12 @@ impl ConnectionDialogView {
                     .py(px(6.0))
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(hsla(0.40, 0.70, 0.45, 0.5))
-                    .bg(hsla(0.40, 0.70, 0.45, 0.12))
+                    .border_color(ok.opacity(0.5))
+                    .bg(ok.opacity(0.10))
                     .child(
                         Icon::new(LucideIcon::CircleCheck)
                             .small()
-                            .text_color(hsla(0.40, 0.75, 0.55, 1.0)),
+                            .text_color(ok),
                     )
                     .child(
                         Label::new(format!("Connected in {latency_ms} ms — {version}")).text_xs(),
@@ -899,12 +904,12 @@ impl ConnectionDialogView {
                     .py(px(6.0))
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(hsla(0.0, 0.75, 0.50, 0.5))
-                    .bg(hsla(0.0, 0.75, 0.50, 0.12))
+                    .border_color(danger.opacity(0.5))
+                    .bg(danger.opacity(0.10))
                     .child(
                         Icon::new(LucideIcon::CircleAlert)
                             .small()
-                            .text_color(hsla(0.0, 0.80, 0.62, 1.0)),
+                            .text_color(danger),
                     )
                     .child(Label::new(format!("Connection failed: {err}")).text_xs())
                     .into_any_element(),

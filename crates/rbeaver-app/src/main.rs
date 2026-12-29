@@ -24,7 +24,7 @@ mod ui;
 mod value_inspector;
 mod workspace_panels;
 
-use gpui_kit::component::theme::{Theme, ThemeMode};
+use gpui_kit::component::theme::ThemeMode;
 use gpui_kit::*;
 
 use crate::shell::RBeaverShell;
@@ -50,8 +50,7 @@ fn main() {
             gpui_kit::init(cx);
             sql_editor::register_keybindings(cx);
             data_grid::register_keybindings(cx);
-            Theme::change(ThemeMode::Dark, None, cx);
-            ui::theme::apply_rbeaver_dark_theme(cx);
+            ui::theme::apply_rbeaver_theme(ThemeMode::Light, cx);
 
             cx.on_action(|_: &Quit, cx| cx.quit());
 

@@ -46,6 +46,7 @@ use crate::state::{
     AppState, AppStateEvent, engine_short_badge, env_tag_badge, env_tag_color,
 };
 use crate::tokio_bridge::TokioBridge;
+use crate::ui::theme::UiTokens;
 
 pub const SQL_EDITOR_KEY_CONTEXT: &str = "SqlEditor";
 
@@ -326,7 +327,7 @@ impl Panel for SqlEditorPanel {
         let env_color = self
             .connection_id
             .and_then(|id| self.app_state.read(cx).find_connection(id))
-            .map(|c| env_tag_color(c.env_tag));
+            .map(|c| env_tag_color(c.env_tag, cx.theme().is_dark()));
 
         h_flex()
             .items_center()
@@ -342,7 +343,7 @@ impl Panel for SqlEditorPanel {
                     div()
                         .size(px(6.0))
                         .rounded_full()
-                        .bg(hsla(0.38, 0.75, 0.50, 1.0)),
+                        .bg(UiTokens::ok_green(cx.theme())),
                 )
             })
             .when(!self.is_running && self.dirty, |row| {
@@ -942,7 +943,7 @@ impl SqlEditorPanel {
         cx: &mut Context<Self>,
     ) {
         let panel_entity = cx.entity().downgrade();
-        let env_color = env_tag_color(env_tag);
+        let env_color = env_tag_color(env_tag, cx.theme().is_dark());
         let env_label = env_tag_badge(env_tag);
         let target_label = match &target_db {
             Some(db) => format!("{conn_name} / {db}"),
@@ -1707,7 +1708,7 @@ impl SqlEditorPanel {
             .into();
 
         let env_badge = bound_conn.as_ref().map(|c| {
-            let color = env_tag_color(c.env_tag);
+            let color = env_tag_color(c.env_tag, theme.is_dark());
             h_flex()
                 .items_center()
                 .gap(px(4.0))
@@ -1753,7 +1754,7 @@ impl SqlEditorPanel {
             .gap(px(6.0))
             .items_center()
             .when(is_prod, |row| {
-                let prod_color = env_tag_color(EnvironmentTag::Production);
+                let prod_color = env_tag_color(EnvironmentTag::Production, theme.is_dark());
                 row.border_t_2()
                     .border_color(prod_color)
                     .bg(prod_color.opacity(0.08))
@@ -1955,7 +1956,7 @@ impl SqlEditorPanel {
                     .icon(
                         Icon::new(LucideIcon::Play)
                             .small()
-                            .text_color(hsla(0.38, 0.72, 0.48, 1.0)),
+                            .text_color(UiTokens::ok_green(theme)),
                     )
                     .tooltip("Execute SQL Statement / Selection (Ctrl+Enter)")
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1971,7 +1972,7 @@ impl SqlEditorPanel {
                     .icon(
                         Icon::new(LucideIcon::FastForward)
                             .small()
-                            .text_color(hsla(0.38, 0.72, 0.48, 1.0)),
+                            .text_color(UiTokens::ok_green(theme)),
                     )
                     .tooltip("Execute Entire Script Sequentially (Alt+X)")
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -2185,9 +2186,9 @@ impl SqlEditorPanel {
                                     .format("%H:%M:%S")
                                     .to_string();
                                 let dot_color = if entry.success {
-                                    hsla(0.38, 0.72, 0.48, 1.0)
+                                    UiTokens::ok_green(theme)
                                 } else {
-                                    hsla(0.0, 0.78, 0.54, 1.0)
+                                    UiTokens::danger_red(theme)
                                 };
                                 let meta = match (entry.row_count, &entry.database_name) {
                                     (Some(r), Some(db)) => {
@@ -2324,7 +2325,7 @@ impl SqlEditorPanel {
                             _ => LucideIcon::Table,
                         };
                         let pin_color = if is_pinned {
-                            hsla(0.11, 0.85, 0.56, 1.0)
+                            UiTokens::warn_amber(theme)
                         } else {
                             muted.opacity(0.6)
                         };
@@ -2346,7 +2347,7 @@ impl SqlEditorPanel {
                             }))
                             .child(
                                 Icon::new(icon).xsmall().text_color(if is_error {
-                                    hsla(0.0, 0.78, 0.56, 1.0)
+                                    UiTokens::danger_red(theme)
                                 } else {
                                     muted
                                 }),
@@ -2471,7 +2472,7 @@ impl SqlEditorPanel {
         let theme = cx.theme();
         let border = theme.border;
         let muted = theme.muted_foreground;
-        let danger = hsla(0.0, 0.78, 0.56, 1.0);
+        let danger = UiTokens::danger_red(theme);
         let jump_pos = err.buffer_line.zip(err.buffer_col);
 
         let mut badges: Vec<SharedString> = Vec::new();
@@ -2573,7 +2574,7 @@ impl SqlEditorPanel {
         let theme = cx.theme();
         let border = theme.border;
         let muted = theme.muted_foreground;
-        let ok_color = hsla(0.38, 0.72, 0.48, 1.0);
+        let ok_color = UiTokens::ok_green(theme);
         let headline = batch
             .message
             .clone()

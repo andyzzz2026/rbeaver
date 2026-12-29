@@ -14,7 +14,7 @@ use gpui_kit::component::dock::{
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
-use gpui_kit::component::theme::ActiveTheme as _;
+use gpui_kit::component::theme::{ActiveTheme as _, ThemeMode};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 use uuid::Uuid;
@@ -174,6 +174,23 @@ impl RBeaverShell {
             state.start_pipeline_pump(cx);
             state.load_connections(cx);
         });
+
+        // Restore saved theme preference off-thread (defaults to Light Mode if unset).
+        let theme_rx = TokioBridge::spawn_blocking(|| {
+            let store = LocalStore::open_default()?;
+            store.get_setting("theme_mode")
+        });
+        let app_state_theme = app_state.clone();
+        cx.spawn_in(window, async move |_, cx| {
+            if let Ok(Ok(Some(mode_str))) = theme_rx.await
+                && mode_str.eq_ignore_ascii_case("dark")
+            {
+                let _ = app_state_theme.update(cx, |state, cx| {
+                    state.set_theme_mode(ThemeMode::Dark, false, cx);
+                });
+            }
+        })
+        .detach();
 
         // Restore any auto-saved SQL script tabs from previous sessions off-thread.
         let scripts_rx = TokioBridge::spawn_blocking(|| {
@@ -336,10 +353,10 @@ impl RBeaverShell {
 
         let app_state = self.app_state.clone();
         let dock_area = self.dock_area.clone();
-        let warn_color = hsla(0.10, 0.85, 0.50, 1.0);
 
         window.open_dialog(cx, move |dialog: Dialog, _window, cx| {
             let theme = cx.theme();
+            let warn_color = UiTokens::warn_amber(theme);
             let muted = theme.muted_foreground;
             let st_commit = app_state.clone();
             let st_rollback = app_state.clone();
@@ -565,14 +582,14 @@ impl RBeaverShell {
         let dock_area = self.dock_area.clone();
 
         let env_badge = active_conn.as_ref().map(|c| {
-            let color = env_tag_color(c.env_tag);
+            let color = env_tag_color(c.env_tag, theme.is_dark());
             badge_pill(env_tag_badge(c.env_tag), color)
         });
 
         let ro_badge = active_conn
             .as_ref()
             .filter(|c| c.read_only)
-            .map(|_| badge_pill_with_icon(LucideIcon::Lock, "RO", UiTokens::muted_dim()));
+            .map(|_| badge_pill_with_icon(LucideIcon::Lock, "RO", UiTokens::muted_dim(theme)));
 
         h_flex()
             .h(px(40.0))
@@ -748,9 +765,9 @@ impl RBeaverShell {
                                     .size(px(6.0))
                                     .rounded_full()
                                     .bg(if auto_commit {
-                                        hsla(0.38, 0.72, 0.48, 1.0)
+                                        UiTokens::ok_green(theme)
                                     } else {
-                                        hsla(0.10, 0.85, 0.50, 1.0)
+                                        UiTokens::warn_amber(theme)
                                     }),
                             )
                             .child(Label::new(if auto_commit { "Auto" } else { "Manual" }).text_xs()),
@@ -848,6 +865,20 @@ impl RBeaverShell {
                 .child(Label::new(elapsed_text).text_xs())
         };
 
+        let is_dark = theme.is_dark();
+        let theme_icon = if is_dark {
+            LucideIcon::Sun
+        } else {
+            LucideIcon::Moon
+        };
+        let theme_label = if is_dark { "Light" } else { "Dark" };
+        let theme_tooltip = if is_dark {
+            "Switch to Light Mode"
+        } else {
+            "Switch to Dark Mode"
+        };
+        let app_state_theme = self.app_state.clone();
+
         h_flex()
             .h(px(26.0))
             .px(px(10.0))
@@ -874,7 +905,7 @@ impl RBeaverShell {
                             .truncate(),
                     ),
             )
-            // Right: Process Status + Elapsed + Cancel (replaces old latency slot), Timezone, Version
+            // Right: Process Status + Elapsed + Cancel, Timezone, Theme Toggle, Version
             .child(
                 h_flex()
                     .items_center()
@@ -887,6 +918,17 @@ impl RBeaverShell {
                             .gap(px(4.0))
                             .child(Icon::new(LucideIcon::Clock).xsmall().text_color(muted))
                             .child(Label::new(self.timezone_label.clone()).text_xs()),
+                    )
+                    .child(
+                        Button::new("sb-theme-toggle")
+                            .xsmall()
+                            .ghost()
+                            .icon(Icon::new(theme_icon).xsmall())
+                            .label(theme_label)
+                            .tooltip(theme_tooltip)
+                            .on_click(move |_, _, cx| {
+                                app_state_theme.update(cx, |s, cx| s.toggle_theme_mode(cx));
+                            }),
                     )
                     .child(
                         div()

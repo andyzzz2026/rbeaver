@@ -18,6 +18,7 @@ use gpui_kit::*;
 use rbeaver_core::{ExplainPlan, ScanKind, format_number_with_separators};
 
 use crate::state::engine_short_badge;
+use crate::ui::theme::UiTokens;
 
 pub struct ExplainPlanView {
     plan: Arc<ExplainPlan>,
@@ -63,8 +64,8 @@ impl ExplainPlanView {
         let theme = cx.theme();
         let border = theme.border;
         let muted = theme.muted_foreground;
-        let warn = hsla(0.08, 0.88, 0.52, 1.0);
-        let ok = hsla(0.38, 0.72, 0.48, 1.0);
+        let warn = UiTokens::warn_amber(theme);
+        let ok = UiTokens::ok_green(theme);
 
         let engine_badge = engine_short_badge(self.plan.engine);
         let node_count = self.plan.node_count();
@@ -217,9 +218,9 @@ impl ExplainPlanView {
         let border = theme.border;
         let muted = theme.muted_foreground;
         let hover_bg = theme.list_hover;
-        let warn = hsla(0.08, 0.88, 0.52, 1.0);
-        let ok = hsla(0.38, 0.72, 0.48, 1.0);
-        let info = hsla(0.56, 0.76, 0.56, 1.0);
+        let warn = UiTokens::warn_amber(theme);
+        let ok = UiTokens::ok_green(theme);
+        let info = UiTokens::db_cyan(theme);
         let mono = theme.mono_font_family.clone();
 
         let rows = self.plan.flatten();

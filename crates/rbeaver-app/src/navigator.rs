@@ -2153,7 +2153,7 @@ fn render_tree_row(
             let is_connected = state.is_connected(conn_id);
             let is_connecting = state.is_connecting(conn_id);
             let env_color = conn
-                .map(|c| env_tag_color(c.env_tag))
+                .map(|c| env_tag_color(c.env_tag, theme.is_dark()))
                 .unwrap_or_else(|| muted);
             let engine_badge = conn.map(|c| engine_short_badge(c.engine)).unwrap_or("DB");
             let has_ssh = conn.is_some_and(|c| c.ssh_tunnel.is_some());
@@ -2170,9 +2170,9 @@ fn render_tree_row(
                         .rounded_full()
                         .flex_shrink_0()
                         .bg(if is_connected {
-                            UiTokens::ok_green()
+                            UiTokens::ok_green(theme)
                         } else if is_connecting {
-                            UiTokens::warn_amber()
+                            UiTokens::warn_amber(theme)
                         } else {
                             env_color.opacity(0.45)
                         }),
@@ -2197,7 +2197,7 @@ fn render_tree_row(
                         .when(read_only, |d| {
                             d.child(Icon::new(LucideIcon::Lock).xsmall().text_color(muted))
                         })
-                        .child(badge_pill(engine_badge, UiTokens::db_cyan())),
+                        .child(badge_pill(engine_badge, UiTokens::db_cyan(theme))),
                 )
                 .into_any_element()
         }
@@ -2220,9 +2220,9 @@ fn render_tree_row(
                     Icon::new(LucideIcon::Database)
                         .xsmall()
                         .text_color(if is_active {
-                            UiTokens::db_cyan()
+                            UiTokens::db_cyan(theme)
                         } else {
-                            UiTokens::db_cyan().opacity(0.72)
+                            UiTokens::db_cyan(theme).opacity(0.72)
                         }),
                 )
                 .child(lbl)
@@ -2236,7 +2236,7 @@ fn render_tree_row(
             .child(
                 Icon::new(LucideIcon::Layers)
                     .xsmall()
-                    .text_color(UiTokens::db_cyan().opacity(0.72)),
+                    .text_color(UiTokens::db_cyan(theme).opacity(0.72)),
             )
             .child(Label::new(entry.item().label.clone()).text_sm().truncate())
             .into_any_element(),
@@ -2257,14 +2257,14 @@ fn render_tree_row(
             let size_label = table_sizes.get(item_id).cloned();
             let highlighted = is_active_table || selected;
             let icon_color = if highlighted {
-                UiTokens::accent_blue_light()
+                UiTokens::accent_blue_text(theme)
             } else {
-                UiTokens::muted_dim()
+                UiTokens::muted_dim(theme)
             };
             let size_color = if highlighted {
-                UiTokens::accent_blue_light().opacity(0.9)
+                UiTokens::accent_blue_text(theme).opacity(0.9)
             } else {
-                UiTokens::muted_dim()
+                UiTokens::muted_dim(theme)
             };
 
             h_flex()
@@ -2340,7 +2340,7 @@ fn render_tree_row(
         .pl(indent)
         .pr(px(10.0))
         .when(is_active_table, |i| {
-            i.bg(UiTokens::accent_blue().opacity(0.16))
+            i.bg(UiTokens::accent_blue(theme).opacity(0.16))
         })
         .child(
             h_flex()

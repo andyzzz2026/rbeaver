@@ -678,13 +678,13 @@ impl TableDesignerPanel {
         let theme = cx.theme();
         let border = theme.border;
         let muted = theme.muted_foreground;
-        let row_alt = theme.sidebar;
-        let sel_bg = theme.accent.opacity(0.24);
-        let ok = UiTokens::ok_green();
-        let warn = UiTokens::warn_amber();
-        let pk_gold = UiTokens::pk_gold();
-        let db_cyan = UiTokens::db_cyan();
-        let danger = UiTokens::danger_red();
+        let row_alt = theme.table_even;
+        let sel_bg = theme.table_active;
+        let ok = UiTokens::ok_green(theme);
+        let warn = UiTokens::warn_amber(theme);
+        let pk_gold = UiTokens::pk_gold(theme);
+        let db_cyan = UiTokens::db_cyan(theme);
+        let danger = UiTokens::danger_red(theme);
         let read_only = self.is_read_only(cx);
 
         let rows = self.schema_buffer.effective_columns(&self.columns);
@@ -875,7 +875,7 @@ impl TableDesignerPanel {
                                 div().w(px(120.0)).flex_shrink_0().overflow_hidden().child(
                                     match row.column.default_value.as_deref() {
                                         Some(v) if v.eq_ignore_ascii_case("NULL") => {
-                                            null_pill().into_any_element()
+                                            null_pill(theme).into_any_element()
                                         }
                                         Some(v) => Label::new(v.to_string())
                                             .text_xs()
@@ -883,11 +883,11 @@ impl TableDesignerPanel {
                                             .truncate()
                                             .into_any_element(),
                                         None if row.column.nullable => {
-                                            null_pill().into_any_element()
+                                            null_pill(theme).into_any_element()
                                         }
                                         None => Label::new("—")
                                             .text_xs()
-                                            .text_color(UiTokens::muted_dim())
+                                            .text_color(UiTokens::muted_dim(theme))
                                             .into_any_element(),
                                     },
                                 ),
@@ -917,11 +917,11 @@ impl TableDesignerPanel {
         let theme = cx.theme();
         let border = theme.border;
         let muted = theme.muted_foreground;
-        let row_alt = theme.sidebar;
-        let sel_bg = theme.accent.opacity(0.24);
-        let ok = UiTokens::ok_green();
-        let warn = UiTokens::warn_amber();
-        let danger = UiTokens::danger_red();
+        let row_alt = theme.table_even;
+        let sel_bg = theme.table_active;
+        let ok = UiTokens::ok_green(theme);
+        let warn = UiTokens::warn_amber(theme);
+        let danger = UiTokens::danger_red(theme);
         let read_only = self.is_read_only(cx);
 
         let rows = self.schema_buffer.effective_indexes(&self.indexes);
@@ -1063,7 +1063,7 @@ impl TableDesignerPanel {
                                         r.child(
                                             Icon::new(LucideIcon::KeyRound)
                                                 .xsmall()
-                                                .text_color(UiTokens::pk_gold()),
+                                                .text_color(UiTokens::pk_gold(theme)),
                                         )
                                     })
                                     .child(name_lbl),
@@ -1072,7 +1072,7 @@ impl TableDesignerPanel {
                             .child(
                                 div().w(px(68.0)).flex_shrink_0().overflow_hidden().child(
                                     if row.index.is_primary {
-                                        badge_pill("PRIMARY", UiTokens::pk_gold()).into_any_element()
+                                        badge_pill("PRIMARY", UiTokens::pk_gold(theme)).into_any_element()
                                     } else if row.index.is_unique {
                                         badge_pill("UNIQUE", warn).into_any_element()
                                     } else {
@@ -1101,7 +1101,7 @@ impl TableDesignerPanel {
         let theme = cx.theme();
         let border = theme.border;
         let muted = theme.muted_foreground;
-        let row_alt = theme.sidebar;
+        let row_alt = theme.table_even;
 
         let pk_and_unique: Vec<&IndexInfo> = self
             .indexes
@@ -1157,10 +1157,10 @@ impl TableDesignerPanel {
                                                 badge_pill_with_icon(
                                                     LucideIcon::KeyRound,
                                                     "PRIMARY KEY",
-                                                    UiTokens::pk_gold(),
+                                                    UiTokens::pk_gold(theme),
                                                 )
                                             } else {
-                                                badge_pill("UNIQUE", UiTokens::warn_amber())
+                                                badge_pill("UNIQUE", UiTokens::warn_amber(theme))
                                             },
                                         ),
                                     )
@@ -1281,8 +1281,8 @@ impl TableDesignerPanel {
         let theme = cx.theme();
         let border = theme.border;
         let muted = theme.muted_foreground;
-        let row_alt = theme.sidebar;
-        let sel_bg = theme.accent.opacity(0.24);
+        let row_alt = theme.table_even;
+        let sel_bg = theme.table_active;
 
         if self.triggers.is_empty() {
             return h_flex()
@@ -1411,9 +1411,9 @@ impl TableDesignerPanel {
         }
         let theme = cx.theme();
         let border = theme.border;
-        let ok = UiTokens::ok_green();
-        let warn = UiTokens::warn_amber();
-        let danger = UiTokens::danger_red();
+        let ok = UiTokens::ok_green(theme);
+        let warn = UiTokens::warn_amber(theme);
+        let danger = UiTokens::danger_red(theme);
         let s = self.schema_buffer.summary();
 
         let mut badges: Vec<AnyElement> = Vec::new();
@@ -1487,7 +1487,7 @@ impl Render for TableDesignerPanel {
         let sidebar_bg = theme.sidebar;
         let border = theme.border;
         let muted = theme.muted_foreground;
-        let danger = hsla(0.0, 0.78, 0.56, 1.0);
+        let danger = UiTokens::danger_red(theme);
         let read_only = self.is_read_only(cx);
 
         let table_size_label: Option<SharedString> = self
@@ -1565,7 +1565,7 @@ impl Render for TableDesignerPanel {
                     .child(
                         Icon::new(LucideIcon::Database)
                             .xsmall()
-                            .text_color(UiTokens::db_cyan()),
+                            .text_color(UiTokens::db_cyan(theme)),
                     )
                     .child(
                         Label::new(format!("{} /", self.database))
@@ -1582,7 +1582,7 @@ impl Render for TableDesignerPanel {
                         Label::new(sz)
                             .ml(px(4.0))
                             .text_xs()
-                            .text_color(UiTokens::muted_dim())
+                            .text_color(UiTokens::muted_dim(theme))
                     })),
             )
             .child(
@@ -1594,7 +1594,7 @@ impl Render for TableDesignerPanel {
                         r.child(badge_pill_with_icon(
                             LucideIcon::Lock,
                             "Read-Only",
-                            UiTokens::muted_dim(),
+                            UiTokens::muted_dim(theme),
                         ))
                     })
                     .child(
@@ -1890,7 +1890,7 @@ impl Render for ColumnEditorDialog {
         let theme = cx.theme();
         let border = theme.border;
         let muted = theme.muted_foreground;
-        let danger = hsla(0.0, 0.78, 0.56, 1.0);
+        let danger = UiTokens::danger_red(theme);
         let show_after = !self.is_edit && matches!(self.engine, EngineKind::MySql | EngineKind::MariaDb);
 
         let presets: &[(&str, &str)] = &[
@@ -2153,7 +2153,7 @@ impl Render for CreateIndexDialog {
         let border = theme.border;
         let muted = theme.muted_foreground;
         let accent = theme.accent;
-        let danger = hsla(0.0, 0.78, 0.56, 1.0);
+        let danger = UiTokens::danger_red(theme);
 
         let index_types: &[&str] = match self.engine {
             EngineKind::PostgreSql => &["BTREE", "HASH", "GIN", "GIST"],

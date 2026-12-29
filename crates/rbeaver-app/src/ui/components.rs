@@ -57,8 +57,8 @@ pub fn badge_pill_with_icon(
 }
 
 /// Muted italic `NULL` cell pill for schemas and data displays.
-pub fn null_pill() -> Div {
-    let muted = UiTokens::muted_dim();
+pub fn null_pill(theme: &Theme) -> Div {
+    let muted = UiTokens::muted_dim(theme);
     div()
         .flex_shrink_0()
         .px(px(5.0))
@@ -89,8 +89,8 @@ pub fn segmented_tab(
     active: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
-    let accent = UiTokens::accent_blue();
-    let active_fg = UiTokens::accent_blue_light();
+    let accent = UiTokens::accent_blue(theme);
+    let active_fg = UiTokens::accent_blue_text(theme);
     let fg = if active {
         active_fg
     } else {
@@ -137,9 +137,9 @@ pub fn vertical_nav_item(
     active: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
-    let accent = UiTokens::accent_blue();
+    let accent = UiTokens::accent_blue(theme);
     let icon_color = if active {
-        UiTokens::accent_blue_light()
+        UiTokens::accent_blue_text(theme)
     } else {
         theme.muted_foreground
     };
@@ -187,7 +187,7 @@ pub fn vertical_nav_item(
             Label::new(n.to_string())
                 .ml_auto()
                 .text_xs()
-                .text_color(UiTokens::muted_dim())
+                .text_color(UiTokens::muted_dim(theme))
         }))
 }
 

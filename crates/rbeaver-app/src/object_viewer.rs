@@ -25,6 +25,7 @@ use uuid::Uuid;
 
 use crate::pipeline::{RetryPolicy, run_db_op};
 use crate::state::AppState;
+use crate::ui::theme::UiTokens;
 use crate::ui::components::{
     hdr_cell as col_hdr, val_fixed as cell_fixed, val_flex as cell_flex, vertical_nav_item,
 };
@@ -624,8 +625,8 @@ impl DatabaseObjectViewerPanel {
         let theme = cx.theme();
         let border = theme.border;
         let muted = theme.muted_foreground;
-        let row_alt = theme.sidebar;
-        let sel_bg = theme.accent.opacity(0.24);
+        let row_alt = theme.table_even;
+        let sel_bg = theme.table_active;
 
         let rows: Vec<&TableInfo> = self
             .tables
@@ -746,8 +747,8 @@ impl DatabaseObjectViewerPanel {
         let theme = cx.theme();
         let border = theme.border;
         let muted = theme.muted_foreground;
-        let row_alt = theme.sidebar;
-        let sel_bg = theme.accent.opacity(0.24);
+        let row_alt = theme.table_even;
+        let sel_bg = theme.table_active;
 
         let rows: Vec<&ViewInfo> = self
             .views
@@ -923,8 +924,8 @@ impl DatabaseObjectViewerPanel {
         let theme = cx.theme();
         let border = theme.border;
         let muted = theme.muted_foreground;
-        let row_alt = theme.sidebar;
-        let sel_bg = theme.accent.opacity(0.24);
+        let row_alt = theme.table_even;
+        let sel_bg = theme.table_active;
 
         let rows: Vec<&RoutineInfo> = self
             .routines
@@ -1067,8 +1068,8 @@ impl DatabaseObjectViewerPanel {
         let theme = cx.theme();
         let border = theme.border;
         let muted = theme.muted_foreground;
-        let row_alt = theme.sidebar;
-        let sel_bg = theme.accent.opacity(0.24);
+        let row_alt = theme.table_even;
+        let sel_bg = theme.table_active;
 
         let rows: Vec<&TriggerInfo> = self
             .triggers
@@ -1142,8 +1143,8 @@ impl DatabaseObjectViewerPanel {
         let theme = cx.theme();
         let border = theme.border;
         let muted = theme.muted_foreground;
-        let row_alt = theme.sidebar;
-        let sel_bg = theme.accent.opacity(0.24);
+        let row_alt = theme.table_even;
+        let sel_bg = theme.table_active;
 
         let rows: Vec<&EventInfo> = self
             .events
@@ -1276,7 +1277,7 @@ impl Render for DatabaseObjectViewerPanel {
         let bg = theme.background;
         let border = theme.border;
         let muted = theme.muted_foreground;
-        let danger = hsla(0.0, 0.78, 0.56, 1.0);
+        let danger = UiTokens::danger_red(theme);
         let is_loading = self.loading_tabs.contains(&self.active_tab);
         let count_label = self
             .active_item_count()

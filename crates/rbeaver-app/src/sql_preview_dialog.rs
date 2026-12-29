@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 use crate::pipeline::{RetryPolicy, run_db_op};
 use crate::state::AppState;
+use crate::ui::theme::UiTokens;
 
 #[derive(Debug, Clone)]
 enum PersistStatus {
@@ -296,9 +297,9 @@ impl Render for SqlPreviewDialogView {
         let border = theme.border;
         let muted = theme.muted_foreground;
         let is_running = matches!(self.status, PersistStatus::Running);
-        let ok = hsla(0.38, 0.72, 0.48, 1.0);
-        let warn = hsla(0.11, 0.85, 0.54, 1.0);
-        let danger = hsla(0.0, 0.78, 0.56, 1.0);
+        let ok = UiTokens::ok_green(theme);
+        let warn = UiTokens::warn_amber(theme);
+        let danger = UiTokens::danger_red(theme);
 
         let stmt_count = self.statements.len();
         let summary_badges: Vec<AnyElement> = match self.mode {

@@ -6,6 +6,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use chrono::{Local, Utc};
+use gpui_kit::component::theme::ThemeMode;
 use gpui_kit::*;
 use rbeaver_core::{
     ConnectionConfig, ConnectionSecrets, CoreError, DatabaseDriver, DatabaseInfo, DatabaseSession,
@@ -116,6 +117,8 @@ pub struct AppState {
     pub catalog_cache: Arc<RwLock<MetadataCatalogCache>>,
     /// Global user preference for SQL keyword casing in autocomplete.
     pub completion_case_mode: KeywordCaseMode,
+    /// Current UI appearance mode (defaults to Light Mode).
+    pub theme_mode: ThemeMode,
 }
 
 impl EventEmitter<AppStateEvent> for AppState {}
@@ -136,7 +139,35 @@ impl AppState {
             pipeline_rx: Some(rx),
             catalog_cache: Arc::new(RwLock::new(MetadataCatalogCache::default())),
             completion_case_mode: KeywordCaseMode::MatchTyped,
+            theme_mode: ThemeMode::Light,
         }
+    }
+
+    /// Switches between Light and Dark themes immediately without restarting the app,
+    /// and optionally persists the choice off-thread to SQLite `app_settings`.
+    pub fn set_theme_mode(&mut self, mode: ThemeMode, persist: bool, cx: &mut Context<Self>) {
+        self.theme_mode = mode;
+        crate::ui::theme::apply_rbeaver_theme(mode, cx);
+        if persist {
+            let value = match mode {
+                ThemeMode::Light => "light",
+                ThemeMode::Dark => "dark",
+            };
+            let _ = TokioBridge::spawn_blocking(move || {
+                let store = LocalStore::open_default()?;
+                store.set_setting("theme_mode", value)
+            });
+        }
+        cx.notify();
+    }
+
+    /// Toggles the UI theme between Light Mode and Dark Mode and persists the choice.
+    pub fn toggle_theme_mode(&mut self, cx: &mut Context<Self>) {
+        let next = match self.theme_mode {
+            ThemeMode::Light => ThemeMode::Dark,
+            ThemeMode::Dark => ThemeMode::Light,
+        };
+        self.set_theme_mode(next, true, cx);
     }
 
     /// Starts the single async pump bridging background pipeline events into `AppState`.
@@ -961,13 +992,23 @@ pub fn duplicate_connection_config(src: &ConnectionConfig) -> ConnectionConfig {
     copy
 }
 
-/// Returns the accent color for a connection's [`EnvironmentTag`].
-pub fn env_tag_color(tag: EnvironmentTag) -> Hsla {
-    match tag {
-        EnvironmentTag::Production => hsla(0.0, 0.78, 0.52, 1.0), // Crimson Red
-        EnvironmentTag::Staging => hsla(0.10, 0.85, 0.50, 1.0),   // Amber / Orange
-        EnvironmentTag::Dev => hsla(0.58, 0.78, 0.56, 1.0),       // Blue
-        EnvironmentTag::Local => hsla(0.41, 0.65, 0.44, 1.0),     // Emerald Green
+/// Returns the accent color for a connection's [`EnvironmentTag`], tuned for contrast
+/// against either Dark or Light surfaces.
+pub fn env_tag_color(tag: EnvironmentTag, is_dark: bool) -> Hsla {
+    if is_dark {
+        match tag {
+            EnvironmentTag::Production => hsla(0.0, 0.78, 0.56, 1.0), // Crimson Red
+            EnvironmentTag::Staging => hsla(0.10, 0.85, 0.52, 1.0),   // Amber / Orange
+            EnvironmentTag::Dev => hsla(0.58, 0.78, 0.58, 1.0),       // Blue
+            EnvironmentTag::Local => hsla(0.41, 0.65, 0.46, 1.0),     // Emerald Green
+        }
+    } else {
+        match tag {
+            EnvironmentTag::Production => hsla(0.0, 0.72, 0.44, 1.0), // Crimson Red
+            EnvironmentTag::Staging => hsla(0.08, 0.86, 0.36, 1.0),   // Deep Amber
+            EnvironmentTag::Dev => hsla(0.61, 0.78, 0.44, 1.0),       // Cobalt Blue
+            EnvironmentTag::Local => hsla(0.41, 0.72, 0.29, 1.0),     // Deep Emerald
+        }
     }
 }
 

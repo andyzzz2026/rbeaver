@@ -1558,7 +1558,7 @@ impl DataGridView {
         let theme = cx.theme();
         let border = theme.border;
         let muted = theme.muted_foreground;
-        let accent = hsla(0.58, 0.78, 0.56, 1.0);
+        let accent = UiTokens::accent_blue(theme);
 
         let table_preview: SharedString =
             infer_source_table_name(&self.base_sql, &self.batch.columns)
@@ -1734,7 +1734,7 @@ impl DataGridView {
         let border = theme.border;
         let muted = theme.muted_foreground;
         let header_bg = theme.sidebar;
-        let accent = hsla(0.58, 0.78, 0.56, 1.0);
+        let accent = UiTokens::accent_blue(theme);
 
         let row_count = self.edit_buffer.total_display_rows(&self.batch);
         let col_count = self.batch.columns.len();
@@ -1839,12 +1839,12 @@ impl DataGridView {
                                             .gap(px(4.0))
                                             .items_center()
                                             .overflow_hidden()
-                                            .child(render_column_type_badge(col.data_type, muted))
+                                            .child(render_column_type_badge(col.data_type, theme))
                                             .when(col.is_primary_key, |row| {
                                                 row.child(
                                                     Icon::new(LucideIcon::KeyRound)
                                                         .xsmall()
-                                                        .text_color(UiTokens::pk_gold()),
+                                                        .text_color(UiTokens::pk_gold(theme)),
                                                 )
                                             })
                                             .child(
@@ -1990,15 +1990,18 @@ impl DataGridView {
                                 let theme = cx.theme();
                                 let border = theme.border;
                                 let muted = theme.muted_foreground;
-                                let alt_bg = theme.sidebar.opacity(0.45);
-                                let sel_row_bg = accent.opacity(0.24);
-                                let sel_cell_bg = accent.opacity(0.34);
-                                let dirty_cell_bg = hsla(0.11, 0.85, 0.54, 0.22);
-                                let dirty_cell_border = hsla(0.11, 0.85, 0.54, 0.75);
-                                let inserted_row_bg = hsla(0.38, 0.72, 0.48, 0.16);
-                                let inserted_fg = hsla(0.38, 0.72, 0.52, 1.0);
-                                let deleted_row_bg = hsla(0.0, 0.78, 0.56, 0.16);
-                                let deleted_fg = hsla(0.0, 0.78, 0.62, 1.0);
+                                let alt_bg = theme.table_even;
+                                let sel_row_bg = accent.opacity(0.20);
+                                let sel_cell_bg = accent.opacity(0.30);
+                                let warn_color = UiTokens::warn_amber(theme);
+                                let ok_color = UiTokens::ok_green(theme);
+                                let danger_color = UiTokens::danger_red(theme);
+                                let dirty_cell_bg = warn_color.opacity(0.18);
+                                let dirty_cell_border = warn_color.opacity(0.75);
+                                let inserted_row_bg = ok_color.opacity(0.14);
+                                let inserted_fg = ok_color;
+                                let deleted_row_bg = danger_color.opacity(0.14);
+                                let deleted_fg = danger_color;
                                 let mono = theme.mono_font_family.clone();
 
                                 range
@@ -2716,9 +2719,9 @@ impl DataGridView {
                         let theme = cx.theme();
                         let border = theme.border;
                         let muted = theme.muted_foreground;
-                        let alt_bg = theme.sidebar.opacity(0.4);
-                        let accent = hsla(0.58, 0.78, 0.56, 1.0);
-                        let dirty_bg = hsla(0.11, 0.85, 0.54, 0.18);
+                        let alt_bg = theme.table_even;
+                        let accent = UiTokens::accent_blue(theme);
+                        let dirty_bg = UiTokens::warn_amber(theme).opacity(0.16);
                         let mono = theme.mono_font_family.clone();
 
                         range
@@ -2774,12 +2777,12 @@ impl DataGridView {
                                             .border_r_1()
                                             .border_color(border.opacity(0.6))
                                             .overflow_hidden()
-                                            .child(render_column_type_badge(col.data_type, muted))
+                                            .child(render_column_type_badge(col.data_type, theme))
                                             .when(col.is_primary_key, |r| {
                                                 r.child(
                                                     Icon::new(LucideIcon::KeyRound)
                                                         .xsmall()
-                                                        .text_color(UiTokens::pk_gold()),
+                                                        .text_color(UiTokens::pk_gold(theme)),
                                                 )
                                             })
                                             .child(
@@ -3110,7 +3113,7 @@ impl DataGridView {
                     })),
             )
             .when(self.selected_rows.len() > 1, |bar| {
-                let accent = hsla(0.58, 0.78, 0.56, 1.0);
+                let accent = UiTokens::accent_blue(theme);
                 bar.child(
                     div()
                         .px(px(6.0))
@@ -3161,33 +3164,34 @@ impl DataGridView {
     }
 }
 
-fn render_column_type_badge(col_type: ColumnType, muted: Hsla) -> AnyElement {
+fn render_column_type_badge(col_type: ColumnType, theme: &gpui_kit::component::theme::Theme) -> AnyElement {
+    let muted = theme.muted_foreground;
     match col_type {
         ColumnType::Integer | ColumnType::Float | ColumnType::Decimal => Label::new("123")
             .text_xs()
             .font_semibold()
-            .text_color(hsla(0.58, 0.78, 0.62, 1.0))
+            .text_color(UiTokens::type_num(theme))
             .into_any_element(),
         ColumnType::Date | ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp => {
             Icon::new(LucideIcon::Clock)
                 .xsmall()
-                .text_color(hsla(0.45, 0.65, 0.52, 1.0))
+                .text_color(UiTokens::type_date(theme))
                 .into_any_element()
         }
         ColumnType::Json => Label::new("{}")
             .text_xs()
             .font_semibold()
-            .text_color(hsla(0.11, 0.82, 0.56, 1.0))
+            .text_color(UiTokens::type_json(theme))
             .into_any_element(),
         ColumnType::Binary => Label::new("01")
             .text_xs()
             .font_semibold()
-            .text_color(hsla(0.76, 0.65, 0.65, 1.0))
+            .text_color(UiTokens::type_bin(theme))
             .into_any_element(),
         ColumnType::Boolean => Label::new("TF")
             .text_xs()
             .font_semibold()
-            .text_color(hsla(0.38, 0.68, 0.52, 1.0))
+            .text_color(UiTokens::type_bool(theme))
             .into_any_element(),
         ColumnType::Text | ColumnType::Uuid | ColumnType::Unknown => Label::new("AZ")
             .text_xs()
@@ -3207,8 +3211,8 @@ impl Render for DataGridView {
         let bg = theme.background;
         let border = theme.border;
         let sidebar = theme.sidebar;
-        let accent = hsla(0.58, 0.78, 0.56, 1.0);
-        let danger = hsla(0.0, 0.78, 0.56, 1.0);
+        let accent = UiTokens::accent_blue(theme);
+        let danger = UiTokens::danger_red(theme);
         let err_msg = self.last_error.clone();
         let inspector_open = self.inspector_open;
         let inspector_width = self.inspector_width;

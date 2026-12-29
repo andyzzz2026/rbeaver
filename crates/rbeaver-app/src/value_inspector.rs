@@ -19,6 +19,8 @@ use rbeaver_core::{
 };
 use uuid::Uuid;
 
+use crate::ui::theme::UiTokens;
+
 fn uuid_key(id: Uuid) -> u64 {
     id.as_u128() as u64
 }
@@ -378,10 +380,10 @@ impl Render for ValueInspectorView {
         let border = theme.border;
         let muted = theme.muted_foreground;
         let mono = theme.mono_font_family.clone();
-        let accent = hsla(0.58, 0.78, 0.56, 1.0);
-        let ok = hsla(0.38, 0.72, 0.48, 1.0);
-        let warn = hsla(0.11, 0.85, 0.54, 1.0);
-        let danger = hsla(0.0, 0.78, 0.56, 1.0);
+        let accent = UiTokens::accent_blue(theme);
+        let ok = UiTokens::ok_green(theme);
+        let warn = UiTokens::warn_amber(theme);
+        let danger = UiTokens::danger_red(theme);
 
         let resolved = self.resolved_mode();
         let mode = self.mode;
@@ -444,7 +446,7 @@ impl Render for ValueInspectorView {
                                         r.child(
                                             Icon::new(LucideIcon::Key)
                                                 .xsmall()
-                                                .text_color(hsla(0.12, 0.85, 0.55, 1.0)),
+                                                .text_color(UiTokens::pk_gold(theme)),
                                         )
                                     })
                                     .child(

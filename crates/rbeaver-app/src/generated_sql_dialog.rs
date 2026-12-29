@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use crate::pipeline::{RetryPolicy, run_db_op};
 use crate::state::AppState;
+use crate::ui::theme::UiTokens;
 
 pub struct GeneratedSqlDialogView {
     kind: GenerateSqlKind,
@@ -244,8 +245,8 @@ impl Render for GeneratedSqlDialogView {
         let theme = cx.theme();
         let border = theme.border;
         let muted = theme.muted_foreground;
-        let ok = hsla(0.38, 0.72, 0.48, 1.0);
-        let accent = hsla(0.58, 0.78, 0.56, 1.0);
+        let ok = UiTokens::ok_green(theme);
+        let accent = UiTokens::accent_blue(theme);
 
         let info_text = if self.kind == GenerateSqlKind::Create {
             format!("{} • {}", self.table_label, self.engine.display_name())

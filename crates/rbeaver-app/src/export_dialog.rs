@@ -25,6 +25,7 @@ use rbeaver_core::{
 };
 
 use crate::tokio_bridge::TokioBridge;
+use crate::ui::theme::UiTokens;
 
 #[derive(Debug, Clone)]
 enum ExportStatus {
@@ -490,7 +491,7 @@ impl Render for ExportDialogView {
                         .into_any_element(),
                 ),
                 ExportStatus::Success(msg) => {
-                    let ok = hsla(0.38, 0.72, 0.48, 1.0);
+                    let ok = UiTokens::ok_green(cx.theme());
                     Some(
                         h_flex()
                             .w_full()
@@ -524,7 +525,7 @@ impl Render for ExportDialogView {
                     )
                 }
                 ExportStatus::Error(err) => {
-                    let danger = hsla(0.0, 0.78, 0.56, 1.0);
+                    let danger = UiTokens::danger_red(cx.theme());
                     Some(
                         h_flex()
                             .w_full()

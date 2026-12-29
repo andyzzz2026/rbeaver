@@ -168,3 +168,69 @@ fn os_keyring_secret_store_roundtrip() {
     store.delete_secrets(id).expect("delete secrets from OS keyring");
     assert!(store.get_secrets(id).unwrap().is_empty());
 }
+
+#[test]
+fn sqlite_app_settings_crud_and_v1_migration() {
+    let tmp_dir = std::env::temp_dir().join(format!("rbeaver_settings_test_{}", Uuid::new_v4()));
+    let db_path = tmp_dir.join("rbeaver.db");
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // Simulate a legacy schema v1 database with an existing connection profile.
+    let cfg = ConnectionConfig::new("Legacy Conn", EngineKind::PostgreSql, "127.0.0.1", "pg");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+             CREATE TABLE connections (
+                 id TEXT PRIMARY KEY, name TEXT NOT NULL, engine TEXT NOT NULL,
+                 config_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+             );
+             CREATE TABLE query_history (
+                 id TEXT PRIMARY KEY, connection_id TEXT, database_name TEXT, sql TEXT NOT NULL,
+                 executed_at TEXT NOT NULL, execution_time_ms INTEGER NOT NULL, row_count INTEGER,
+                 success INTEGER NOT NULL, error_message TEXT
+             );
+             CREATE TABLE saved_scripts (
+                 id TEXT PRIMARY KEY, name TEXT NOT NULL, connection_id TEXT, database_name TEXT,
+                 sql TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+             );
+             INSERT INTO schema_migrations (version, applied_at) VALUES (1, '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO connections (id, name, engine, config_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                cfg.id.to_string(),
+                cfg.name,
+                cfg.engine.as_str(),
+                serde_json::to_string(&cfg).unwrap(),
+                cfg.created_at.to_rfc3339(),
+                cfg.updated_at.to_rfc3339(),
+            ],
+        )
+        .unwrap();
+    }
+
+    // Reopen through LocalStore: must migrate v1 -> v2 without losing existing data.
+    {
+        let store = LocalStore::open_path(&db_path).unwrap();
+        assert_eq!(store.list_connections().unwrap(), vec![cfg.clone()]);
+        assert_eq!(store.get_setting("theme_mode").unwrap(), None);
+
+        store.set_setting("theme_mode", "dark").unwrap();
+        assert_eq!(store.get_setting("theme_mode").unwrap().as_deref(), Some("dark"));
+
+        store.set_setting("theme_mode", "light").unwrap();
+        assert_eq!(store.get_setting("theme_mode").unwrap().as_deref(), Some("light"));
+    }
+
+    // Reopen again to verify persistence across sessions and idempotent migration.
+    {
+        let store = LocalStore::open_path(&db_path).unwrap();
+        assert_eq!(store.get_setting("theme_mode").unwrap().as_deref(), Some("light"));
+        assert_eq!(store.list_connections().unwrap().len(), 1);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
