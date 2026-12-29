@@ -21,10 +21,10 @@ use rbeaver_core::{
 };
 use uuid::Uuid;
 
+use crate::pipeline::{RetryPolicy, run_db_op};
 use crate::state::{
     AppState, AppStateEvent, ConnectionDialogMode, engine_short_badge, env_tag_color,
 };
-use crate::tokio_bridge::TokioBridge;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FolderKind {
@@ -289,6 +289,24 @@ impl NavNodeKey {
             _ => None,
         }
     }
+
+    pub fn connection_id(&self) -> Option<Uuid> {
+        match self {
+            Self::Connection(id)
+            | Self::Database { conn_id: id, .. }
+            | Self::Folder { conn_id: id, .. }
+            | Self::Table { conn_id: id, .. }
+            | Self::TableFolder { conn_id: id, .. }
+            | Self::Column { conn_id: id, .. }
+            | Self::Index { conn_id: id, .. }
+            | Self::View { conn_id: id, .. }
+            | Self::Routine { conn_id: id, .. }
+            | Self::Trigger { conn_id: id, .. }
+            | Self::Event { conn_id: id, .. }
+            | Self::Sequence { conn_id: id, .. } => Some(*id),
+            Self::Info(_) => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -420,8 +438,12 @@ impl NavigatorPanel {
                     AppStateEvent::SessionDisconnected(conn_id) => {
                         let conn_key = NavNodeKey::Connection(*conn_id).encode().to_string();
                         this.expanded_ids.remove(&conn_key);
-                        this.loading_ids.remove(&conn_key);
-                        this.error_by_node.remove(&conn_key);
+                        this.loading_ids.retain(|k| {
+                            NavNodeKey::decode(k).and_then(|n| n.connection_id()) != Some(*conn_id)
+                        });
+                        this.error_by_node.retain(|k, _| {
+                            NavNodeKey::decode(k).and_then(|n| n.connection_id()) != Some(*conn_id)
+                        });
                         this.cache.remove(conn_id);
                         this.rebuild_tree(cx);
                     }
@@ -553,26 +575,31 @@ impl NavigatorPanel {
     }
 
     fn refresh_databases(&mut self, conn_id: Uuid, cx: &mut Context<Self>) {
-        let Some(session) = self
-            .app_state
-            .read(cx)
-            .sessions
-            .get(&conn_id)
-            .map(|s| s.session.clone())
-        else {
-            return;
-        };
-
         let node_key = NavNodeKey::Connection(conn_id).encode().to_string();
         self.loading_ids.insert(node_key.clone());
         self.error_by_node.remove(&node_key);
         self.rebuild_tree(cx);
 
-        let rx = TokioBridge::spawn(async move { session.list_databases().await });
+        let app_state = self.app_state.clone();
+        let (_cancel, rx) = run_db_op(
+            &app_state,
+            conn_id,
+            "Loading databases...",
+            None,
+            RetryPolicy::ReconnectAndRetryOnce,
+            None,
+            move |session, _cancel| async move { session.list_databases().await },
+            cx,
+        );
         cx.spawn(async move |this, cx| {
-            let Ok(result) = rx.await else {
-                return;
-            };
+            let (result, _elapsed) = rx.await.unwrap_or_else(|_| {
+                (
+                    Err(rbeaver_core::CoreError::ConnectionFailed(
+                        "Background database load was aborted".to_string(),
+                    )),
+                    std::time::Duration::ZERO,
+                )
+            });
             let _ = this.update(cx, |panel, cx| {
                 panel.loading_ids.remove(&node_key);
                 match result {
@@ -601,16 +628,6 @@ impl NavigatorPanel {
     }
 
     fn load_folder(&mut self, conn_id: Uuid, db: String, kind: FolderKind, cx: &mut Context<Self>) {
-        let Some(session) = self
-            .app_state
-            .read(cx)
-            .sessions
-            .get(&conn_id)
-            .map(|s| s.session.clone())
-        else {
-            return;
-        };
-
         let node_key = NavNodeKey::Folder {
             conn_id,
             db: db.clone(),
@@ -622,12 +639,32 @@ impl NavigatorPanel {
         self.error_by_node.remove(&node_key);
         self.rebuild_tree(cx);
 
+        let app_state = self.app_state.clone();
         let db_for_task = db.clone();
         match kind {
             FolderKind::Tables => {
-                let rx = TokioBridge::spawn(async move { session.list_tables(&db_for_task).await });
+                let (_cancel, rx) = run_db_op(
+                    &app_state,
+                    conn_id,
+                    "Loading tables...",
+                    Some(db.clone()),
+                    RetryPolicy::ReconnectAndRetryOnce,
+                    None,
+                    move |session, _cancel| {
+                        let d = db_for_task.clone();
+                        async move { session.list_tables(&d).await }
+                    },
+                    cx,
+                );
                 cx.spawn(async move |this, cx| {
-                    let Ok(result) = rx.await else { return };
+                    let (result, _) = rx.await.unwrap_or_else(|_| {
+                        (
+                            Err(rbeaver_core::CoreError::ConnectionFailed(
+                                "Background table list load was aborted".to_string(),
+                            )),
+                            std::time::Duration::ZERO,
+                        )
+                    });
                     let _ = this.update(cx, |panel, cx| {
                         panel.loading_ids.remove(&node_key);
                         match result {
@@ -656,9 +693,28 @@ impl NavigatorPanel {
                 .detach();
             }
             FolderKind::Views => {
-                let rx = TokioBridge::spawn(async move { session.list_views(&db_for_task).await });
+                let (_cancel, rx) = run_db_op(
+                    &app_state,
+                    conn_id,
+                    "Loading views...",
+                    Some(db.clone()),
+                    RetryPolicy::ReconnectAndRetryOnce,
+                    None,
+                    move |session, _cancel| {
+                        let d = db_for_task.clone();
+                        async move { session.list_views(&d).await }
+                    },
+                    cx,
+                );
                 cx.spawn(async move |this, cx| {
-                    let Ok(result) = rx.await else { return };
+                    let (result, _) = rx.await.unwrap_or_else(|_| {
+                        (
+                            Err(rbeaver_core::CoreError::ConnectionFailed(
+                                "Background view list load was aborted".to_string(),
+                            )),
+                            std::time::Duration::ZERO,
+                        )
+                    });
                     let _ = this.update(cx, |panel, cx| {
                         panel.loading_ids.remove(&node_key);
                         match result {
@@ -682,10 +738,28 @@ impl NavigatorPanel {
                 .detach();
             }
             FolderKind::Procedures => {
-                let rx =
-                    TokioBridge::spawn(async move { session.list_routines(&db_for_task).await });
+                let (_cancel, rx) = run_db_op(
+                    &app_state,
+                    conn_id,
+                    "Loading routines...",
+                    Some(db.clone()),
+                    RetryPolicy::ReconnectAndRetryOnce,
+                    None,
+                    move |session, _cancel| {
+                        let d = db_for_task.clone();
+                        async move { session.list_routines(&d).await }
+                    },
+                    cx,
+                );
                 cx.spawn(async move |this, cx| {
-                    let Ok(result) = rx.await else { return };
+                    let (result, _) = rx.await.unwrap_or_else(|_| {
+                        (
+                            Err(rbeaver_core::CoreError::ConnectionFailed(
+                                "Background routine list load was aborted".to_string(),
+                            )),
+                            std::time::Duration::ZERO,
+                        )
+                    });
                     let _ = this.update(cx, |panel, cx| {
                         panel.loading_ids.remove(&node_key);
                         match result {
@@ -709,11 +783,28 @@ impl NavigatorPanel {
                 .detach();
             }
             FolderKind::Triggers => {
-                let rx = TokioBridge::spawn(async move {
-                    session.list_triggers(&db_for_task, None).await
-                });
+                let (_cancel, rx) = run_db_op(
+                    &app_state,
+                    conn_id,
+                    "Loading triggers...",
+                    Some(db.clone()),
+                    RetryPolicy::ReconnectAndRetryOnce,
+                    None,
+                    move |session, _cancel| {
+                        let d = db_for_task.clone();
+                        async move { session.list_triggers(&d, None).await }
+                    },
+                    cx,
+                );
                 cx.spawn(async move |this, cx| {
-                    let Ok(result) = rx.await else { return };
+                    let (result, _) = rx.await.unwrap_or_else(|_| {
+                        (
+                            Err(rbeaver_core::CoreError::ConnectionFailed(
+                                "Background trigger list load was aborted".to_string(),
+                            )),
+                            std::time::Duration::ZERO,
+                        )
+                    });
                     let _ = this.update(cx, |panel, cx| {
                         panel.loading_ids.remove(&node_key);
                         match result {
@@ -737,9 +828,28 @@ impl NavigatorPanel {
                 .detach();
             }
             FolderKind::Events => {
-                let rx = TokioBridge::spawn(async move { session.list_events(&db_for_task).await });
+                let (_cancel, rx) = run_db_op(
+                    &app_state,
+                    conn_id,
+                    "Loading events...",
+                    Some(db.clone()),
+                    RetryPolicy::ReconnectAndRetryOnce,
+                    None,
+                    move |session, _cancel| {
+                        let d = db_for_task.clone();
+                        async move { session.list_events(&d).await }
+                    },
+                    cx,
+                );
                 cx.spawn(async move |this, cx| {
-                    let Ok(result) = rx.await else { return };
+                    let (result, _) = rx.await.unwrap_or_else(|_| {
+                        (
+                            Err(rbeaver_core::CoreError::ConnectionFailed(
+                                "Background event list load was aborted".to_string(),
+                            )),
+                            std::time::Duration::ZERO,
+                        )
+                    });
                     let _ = this.update(cx, |panel, cx| {
                         panel.loading_ids.remove(&node_key);
                         match result {
@@ -763,10 +873,28 @@ impl NavigatorPanel {
                 .detach();
             }
             FolderKind::Sequences => {
-                let rx =
-                    TokioBridge::spawn(async move { session.list_sequences(&db_for_task).await });
+                let (_cancel, rx) = run_db_op(
+                    &app_state,
+                    conn_id,
+                    "Loading sequences...",
+                    Some(db.clone()),
+                    RetryPolicy::ReconnectAndRetryOnce,
+                    None,
+                    move |session, _cancel| {
+                        let d = db_for_task.clone();
+                        async move { session.list_sequences(&d).await }
+                    },
+                    cx,
+                );
                 cx.spawn(async move |this, cx| {
-                    let Ok(result) = rx.await else { return };
+                    let (result, _) = rx.await.unwrap_or_else(|_| {
+                        (
+                            Err(rbeaver_core::CoreError::ConnectionFailed(
+                                "Background sequence list load was aborted".to_string(),
+                            )),
+                            std::time::Duration::ZERO,
+                        )
+                    });
                     let _ = this.update(cx, |panel, cx| {
                         panel.loading_ids.remove(&node_key);
                         match result {
@@ -800,16 +928,6 @@ impl NavigatorPanel {
         kind: TableSubFolder,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self
-            .app_state
-            .read(cx)
-            .sessions
-            .get(&conn_id)
-            .map(|s| s.session.clone())
-        else {
-            return;
-        };
-
         let node_key = NavNodeKey::TableFolder {
             conn_id,
             db: db.clone(),
@@ -822,15 +940,34 @@ impl NavigatorPanel {
         self.error_by_node.remove(&node_key);
         self.rebuild_tree(cx);
 
+        let app_state = self.app_state.clone();
         let db_task = db.clone();
         let table_task = table.clone();
         match kind {
             TableSubFolder::Columns => {
-                let rx = TokioBridge::spawn(async move {
-                    session.list_columns(&db_task, &table_task).await
-                });
+                let (_cancel, rx) = run_db_op(
+                    &app_state,
+                    conn_id,
+                    "Loading columns...",
+                    Some(db.clone()),
+                    RetryPolicy::ReconnectAndRetryOnce,
+                    None,
+                    move |session, _cancel| {
+                        let d = db_task.clone();
+                        let t = table_task.clone();
+                        async move { session.list_columns(&d, &t).await }
+                    },
+                    cx,
+                );
                 cx.spawn(async move |this, cx| {
-                    let Ok(result) = rx.await else { return };
+                    let (result, _) = rx.await.unwrap_or_else(|_| {
+                        (
+                            Err(rbeaver_core::CoreError::ConnectionFailed(
+                                "Background column load was aborted".to_string(),
+                            )),
+                            std::time::Duration::ZERO,
+                        )
+                    });
                     let _ = this.update(cx, |panel, cx| {
                         panel.loading_ids.remove(&node_key);
                         match result {
@@ -864,11 +1001,29 @@ impl NavigatorPanel {
                 .detach();
             }
             TableSubFolder::Indexes => {
-                let rx = TokioBridge::spawn(async move {
-                    session.list_indexes(&db_task, &table_task).await
-                });
+                let (_cancel, rx) = run_db_op(
+                    &app_state,
+                    conn_id,
+                    "Loading indexes...",
+                    Some(db.clone()),
+                    RetryPolicy::ReconnectAndRetryOnce,
+                    None,
+                    move |session, _cancel| {
+                        let d = db_task.clone();
+                        let t = table_task.clone();
+                        async move { session.list_indexes(&d, &t).await }
+                    },
+                    cx,
+                );
                 cx.spawn(async move |this, cx| {
-                    let Ok(result) = rx.await else { return };
+                    let (result, _) = rx.await.unwrap_or_else(|_| {
+                        (
+                            Err(rbeaver_core::CoreError::ConnectionFailed(
+                                "Background index load was aborted".to_string(),
+                            )),
+                            std::time::Duration::ZERO,
+                        )
+                    });
                     let _ = this.update(cx, |panel, cx| {
                         panel.loading_ids.remove(&node_key);
                         match result {
@@ -1270,6 +1425,14 @@ impl NavigatorPanel {
                 )
                 .disabled(true),
             );
+        } else if let Some(err) = self.error_by_node.get(&cols_key_str) {
+            col_children.push(
+                TreeItem::new(
+                    NavNodeKey::Info(format!("err-{cols_key_str}")).encode(),
+                    format!("Error: {err}"),
+                )
+                .disabled(true),
+            );
         } else if let Some(cols) = tc.and_then(|t| t.columns.as_ref()) {
             for c in cols {
                 let pk = if c.is_primary_key { " [PK]" } else { "" };
@@ -1292,6 +1455,14 @@ impl NavigatorPanel {
                 TreeItem::new(
                     NavNodeKey::Info(format!("loading-{idxs_key_str}")).encode(),
                     "Loading...",
+                )
+                .disabled(true),
+            );
+        } else if let Some(err) = self.error_by_node.get(&idxs_key_str) {
+            idx_children.push(
+                TreeItem::new(
+                    NavNodeKey::Info(format!("err-{idxs_key_str}")).encode(),
+                    format!("Error: {err}"),
                 )
                 .disabled(true),
             );
@@ -1555,6 +1726,23 @@ impl NavigatorPanel {
                                     TableSubFolder::Indexes,
                                     cx,
                                 );
+                            });
+                        }),
+                )
+            }
+            NavNodeKey::TableFolder {
+                conn_id,
+                db,
+                table,
+                kind,
+            } => {
+                let panel = panel_entity.clone();
+                menu.item(
+                    PopupMenuItem::new("Refresh")
+                        .icon(Icon::new(LucideIcon::RefreshCw).small())
+                        .on_click(move |_, _, cx| {
+                            panel.update(cx, |p, cx| {
+                                p.load_table_folder(conn_id, db.clone(), table.clone(), kind, cx);
                             });
                         }),
                 )

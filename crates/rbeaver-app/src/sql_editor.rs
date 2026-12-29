@@ -26,11 +26,10 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rbeaver_core::{
-    CoreError, DangerousStatement, DatabaseSession, EngineKind, EnvironmentTag, KeywordCaseMode,
-    QueryRequest, ResultBatch, SqlErrorLocation, SqlStatementSpan, build_explain_sql,
-    check_read_only, detect_dangerous_statements, extract_error_location, format_sql,
-    infer_result_tab_title, infer_source_table_name, parse_explain_batch, split_statements,
-    statement_at_cursor,
+    CoreError, DangerousStatement, EngineKind, EnvironmentTag, KeywordCaseMode, QueryRequest,
+    ResultBatch, SqlErrorLocation, SqlStatementSpan, build_explain_sql, check_read_only,
+    detect_dangerous_statements, extract_error_location, format_sql, infer_result_tab_title,
+    infer_source_table_name, parse_explain_batch, split_statements, statement_at_cursor,
 };
 use rbeaver_storage::{LocalStore, QueryHistoryEntry, SavedScript};
 use tokio_util::sync::CancellationToken;
@@ -41,6 +40,7 @@ use crate::completion_provider::{
 };
 use crate::data_grid::DataGridView;
 use crate::explain_view::ExplainPlanView;
+use crate::pipeline::{RetryPolicy, run_db_op};
 use crate::state::{
     AppState, AppStateEvent, engine_short_badge, env_tag_badge, env_tag_color,
 };
@@ -258,6 +258,14 @@ pub struct SqlEditorPanel {
     history_entries: Vec<QueryHistoryEntry>,
 
     _subscriptions: Vec<Subscription>,
+}
+
+impl Drop for SqlEditorPanel {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.active_cancel.take() {
+            cancel.cancel();
+        }
+    }
 }
 
 impl EventEmitter<PanelEvent> for SqlEditorPanel {}
@@ -685,7 +693,7 @@ impl SqlEditorPanel {
     fn resolve_execution_context(
         &mut self,
         cx: &mut Context<Self>,
-    ) -> Option<(Uuid, Arc<dyn DatabaseSession>, bool, Option<String>)> {
+    ) -> Option<(Uuid, EngineKind, bool, Option<String>)> {
         let Some(conn_id) = self.connection_id else {
             self.push_error_result(
                 "",
@@ -704,22 +712,11 @@ impl SqlEditorPanel {
         };
 
         let state = self.app_state.read(cx);
-        let read_only = state
-            .find_connection(conn_id)
-            .map(|c| c.read_only)
-            .unwrap_or(false);
-        let conn_name = state
-            .find_connection(conn_id)
-            .map(|c| c.name.clone())
-            .unwrap_or_else(|| conn_id.to_string());
-
-        let Some(active) = state.sessions.get(&conn_id) else {
+        let Some(conn_cfg) = state.find_connection(conn_id) else {
             self.push_error_result(
                 "",
                 QueryErrorInfo {
-                    message: format!(
-                        "Connection '{conn_name}' is not connected. Expand it in the Connections navigator or select it in the toolbar to connect."
-                    ),
+                    message: "Selected connection profile no longer exists.".to_string(),
                     code: None,
                     sql_state: None,
                     location: None,
@@ -735,9 +732,10 @@ impl SqlEditorPanel {
         let target_db = self
             .database
             .clone()
-            .or_else(|| active.active_database.clone());
+            .or_else(|| state.sessions.get(&conn_id).and_then(|s| s.active_database.clone()))
+            .or_else(|| conn_cfg.default_database.clone());
 
-        Some((conn_id, active.session.clone(), read_only, target_db))
+        Some((conn_id, conn_cfg.engine, conn_cfg.read_only, target_db))
     }
 
     /// Executes the selected SQL or the single statement under the cursor (`Ctrl+Enter` / `Ctrl+Shift+Enter`).
@@ -805,7 +803,7 @@ impl SqlEditorPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((conn_id, session, read_only, target_db)) = self.resolve_execution_context(cx)
+        let Some((conn_id, _engine, read_only, target_db)) = self.resolve_execution_context(cx)
         else {
             return;
         };
@@ -845,7 +843,6 @@ impl SqlEditorPanel {
                 statements,
                 open_in_new_tab,
                 conn_id,
-                session,
                 window,
                 cx,
             );
@@ -854,7 +851,6 @@ impl SqlEditorPanel {
 
         self.execute_statements_confirmed(
             conn_id,
-            session,
             target_db,
             full_text,
             statements,
@@ -875,7 +871,6 @@ impl SqlEditorPanel {
         statements: Vec<ResolvedStatement>,
         open_in_new_tab: bool,
         conn_id: Uuid,
-        session: Arc<dyn DatabaseSession>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -896,7 +891,6 @@ impl SqlEditorPanel {
             let full_exec = full_text.clone();
             let stmts_exec = statements.clone();
             let db_exec = target_db.clone();
-            let sess_exec = session.clone();
 
             dialog
                 .title(title.clone())
@@ -1004,12 +998,10 @@ impl SqlEditorPanel {
                                             let full_c = full_exec.clone();
                                             let stmts_c = stmts_exec.clone();
                                             let db_c = db_exec.clone();
-                                            let sess_c = sess_exec.clone();
                                             window.close_dialog(cx);
                                             let _ = pe_exec.update(cx, |panel, cx| {
                                                 panel.execute_statements_confirmed(
                                                     conn_id,
-                                                    sess_c,
                                                     db_c,
                                                     full_c,
                                                     stmts_c,
@@ -1029,7 +1021,6 @@ impl SqlEditorPanel {
     fn execute_statements_confirmed(
         &mut self,
         conn_id: Uuid,
-        session: Arc<dyn DatabaseSession>,
         target_db: Option<String>,
         full_text: String,
         statements: Vec<ResolvedStatement>,
@@ -1048,7 +1039,8 @@ impl SqlEditorPanel {
         } else {
             "Executing query...".into()
         };
-        self.app_state.update(cx, |s, cx| {
+        let app_state = self.app_state.clone();
+        app_state.update(cx, |s, cx| {
             s.set_status("Executing SQL query...", cx);
         });
         cx.notify();
@@ -1078,70 +1070,98 @@ impl SqlEditorPanel {
         })
         .detach();
 
-        // Run statements sequentially on the background Tokio runtime
+        // Run statements sequentially through the unified DB operation pipeline.
         let statements_for_bg = statements.clone();
         let db_for_bg = target_db.clone();
-        let rx = TokioBridge::spawn(async move {
-            let mut outputs: Vec<(ResolvedStatement, u64, Result<ResultBatch, CoreError>)> =
-                Vec::with_capacity(statements_for_bg.len());
+        let (_cancel, rx) = run_db_op(
+            &app_state,
+            conn_id,
+            "Executing query...",
+            target_db.clone(),
+            RetryPolicy::NoRetryInManualTxn,
+            Some(cancel),
+            move |session, cancel| {
+                let stmts = statements_for_bg.clone();
+                let db_opt = db_for_bg.clone();
+                async move {
+                    let mut outputs: Vec<(ResolvedStatement, u64, Result<ResultBatch, CoreError>)> =
+                        Vec::with_capacity(stmts.len());
 
-            // Ensure session is pointed at this tab's chosen database if specified
-            if let Some(ref db_name) = db_for_bg
-                && let Ok(current_db) = session.active_database().await
-                && current_db.as_deref() != Some(db_name.as_str())
-            {
-                let _ = session.set_active_database(db_name).await;
-            }
+                    for (idx, stmt) in stmts.into_iter().enumerate() {
+                        if cancel.is_cancelled() {
+                            outputs.push((stmt, 0, Err(CoreError::Cancelled)));
+                            break;
+                        }
 
-            for stmt in statements_for_bg {
-                if cancel.is_cancelled() {
-                    outputs.push((stmt, 0, Err(CoreError::Cancelled)));
-                    break;
-                }
+                        let started = Instant::now();
+                        let res = session
+                            .execute_query(
+                                QueryRequest::new(stmt.sql.clone())
+                                    .with_optional_database(db_opt.clone()),
+                                cancel.clone(),
+                            )
+                            .await;
+                        let elapsed_ms = started.elapsed().as_millis() as u64;
 
-                let started = Instant::now();
-                let res = session
-                    .execute_query(QueryRequest::new(stmt.sql.clone()), cancel.clone())
-                    .await;
-                let elapsed_ms = started.elapsed().as_millis() as u64;
+                        // If the very first statement fails due to a dropped connection,
+                        // bubble it up so the unified pipeline reconnects and retries once.
+                        if idx == 0
+                            && let Err(ref err) = res
+                            && err.is_connection_lost()
+                            && !cancel.is_cancelled()
+                        {
+                            return Err(CoreError::ConnectionClosed(err.to_string()));
+                        }
 
-                // Record every executed statement in local SQLite query history
-                let history_entry = match &res {
-                    Ok(batch) => QueryHistoryEntry::success(
-                        Some(conn_id),
-                        db_for_bg.clone(),
-                        stmt.sql.clone(),
-                        elapsed_ms,
-                        Some(batch.row_count),
-                    ),
-                    Err(err) => QueryHistoryEntry::failure(
-                        Some(conn_id),
-                        db_for_bg.clone(),
-                        stmt.sql.clone(),
-                        elapsed_ms,
-                        err.to_string(),
-                    ),
-                };
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(store) = LocalStore::open_default() {
-                        let _ = store.add_query_history(&history_entry);
+                        // Record every executed statement in local SQLite query history
+                        let history_entry = match &res {
+                            Ok(batch) => QueryHistoryEntry::success(
+                                Some(conn_id),
+                                db_opt.clone(),
+                                stmt.sql.clone(),
+                                elapsed_ms,
+                                Some(batch.row_count),
+                            ),
+                            Err(err) => QueryHistoryEntry::failure(
+                                Some(conn_id),
+                                db_opt.clone(),
+                                stmt.sql.clone(),
+                                elapsed_ms,
+                                err.to_string(),
+                            ),
+                        };
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Ok(store) = LocalStore::open_default() {
+                                let _ = store.add_query_history(&history_entry);
+                            }
+                        })
+                        .await;
+
+                        let is_err = res.is_err();
+                        outputs.push((stmt, elapsed_ms, res));
+                        if is_err {
+                            break;
+                        }
                     }
-                })
-                .await;
 
-                let is_err = res.is_err();
-                outputs.push((stmt, elapsed_ms, res));
-                if is_err {
-                    break;
+                    Ok(outputs)
                 }
-            }
+            },
+            cx,
+        );
 
-            outputs
-        });
-
+        let statements_for_err = statements.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(outputs) = rx.await else {
-                return;
+            let outputs = match rx.await {
+                Ok((Ok(out), _)) => out,
+                Ok((Err(err), elapsed)) => {
+                    let ms = elapsed.as_millis() as u64;
+                    match statements_for_err.into_iter().next() {
+                        Some(stmt) => vec![(stmt, ms, Err(err))],
+                        None => Vec::new(),
+                    }
+                }
+                Err(_) => Vec::new(),
             };
             let _ = this.update_in(cx, |panel, window, cx| {
                 panel.is_running = false;
@@ -1205,7 +1225,6 @@ impl SqlEditorPanel {
                 panel.running_status_text = last_summary.clone().into();
                 panel.app_state.update(cx, |s, cx| {
                     s.last_latency_ms = Some(total_ms);
-                    s.refresh_memory(cx);
                     s.set_status(last_summary, cx);
                 });
 
@@ -1242,12 +1261,11 @@ impl SqlEditorPanel {
             return;
         };
 
-        let Some((_conn_id, session, read_only, target_db)) = self.resolve_execution_context(cx)
+        let Some((conn_id, engine, read_only, target_db)) = self.resolve_execution_context(cx)
         else {
             return;
         };
 
-        let engine = session.engine();
         let source_sql = resolved.sql.clone();
         let explain_sql = build_explain_sql(&source_sql, engine);
 
@@ -1263,7 +1281,8 @@ impl SqlEditorPanel {
         self.execution_started_at = Some(Instant::now());
         self.live_elapsed_ms = 0;
         self.running_status_text = "Generating execution plan...".into();
-        self.app_state.update(cx, |s, cx| {
+        let app_state = self.app_state.clone();
+        app_state.update(cx, |s, cx| {
             s.set_status("Running EXPLAIN plan...", cx);
         });
         cx.notify();
@@ -1271,28 +1290,45 @@ impl SqlEditorPanel {
         let explain_sql_bg = explain_sql.clone();
         let source_sql_bg = source_sql.clone();
         let db_bg = target_db.clone();
-        let rx = TokioBridge::spawn(async move {
-            if let Some(ref db_name) = db_bg
-                && let Ok(current_db) = session.active_database().await
-                && current_db.as_deref() != Some(db_name.as_str())
-            {
-                let _ = session.set_active_database(db_name).await;
-            }
-            let started = Instant::now();
-            let res = session
-                .execute_query(
-                    QueryRequest::new(explain_sql_bg.clone()).with_limit(200),
-                    cancel,
-                )
-                .await;
-            let elapsed_ms = started.elapsed().as_millis() as u64;
-            (res, elapsed_ms, source_sql_bg, explain_sql_bg)
-        });
+        let (_cancel, rx) = run_db_op(
+            &app_state,
+            conn_id,
+            "Running EXPLAIN...",
+            target_db,
+            RetryPolicy::ReconnectAndRetryOnce,
+            Some(cancel),
+            move |session, cancel| {
+                let sql = explain_sql_bg.clone();
+                let db = db_bg.clone();
+                async move {
+                    session
+                        .execute_query(
+                            QueryRequest::new(sql)
+                                .with_limit(200)
+                                .with_optional_database(db),
+                            cancel,
+                        )
+                        .await
+                }
+            },
+            cx,
+        );
 
+        let explain_sql_done = explain_sql.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let Ok((res, elapsed_ms, source_sql, explain_sql)) = rx.await else {
+            let Ok((res, elapsed)) = rx.await else {
+                let _ = this.update(cx, |panel, cx| {
+                    panel.is_running = false;
+                    panel.active_cancel = None;
+                    panel.execution_started_at = None;
+                    panel.running_status_text = "EXPLAIN aborted unexpectedly".into();
+                    cx.notify();
+                });
                 return;
             };
+            let elapsed_ms = elapsed.as_millis() as u64;
+            let source_sql = source_sql_bg;
+            let explain_sql = explain_sql_done;
             let _ = this.update_in(cx, |panel, window, cx| {
                 panel.is_running = false;
                 panel.active_cancel = None;
@@ -1472,7 +1508,6 @@ impl SqlEditorPanel {
             } else if self.active_result_index >= self.result_tabs.len() {
                 self.active_result_index = self.result_tabs.len() - 1;
             }
-            self.app_state.update(cx, |s, cx| s.refresh_memory(cx));
             cx.notify();
         }
     }

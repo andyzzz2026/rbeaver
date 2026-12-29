@@ -23,8 +23,8 @@ use rbeaver_core::{
 };
 use uuid::Uuid;
 
+use crate::pipeline::{RetryPolicy, run_db_op};
 use crate::state::AppState;
-use crate::tokio_bridge::TokioBridge;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DbObjectTab {
@@ -260,28 +260,39 @@ impl DatabaseObjectViewerPanel {
         if self.loading_tabs.contains(&tab) {
             return;
         }
-        let Some(session) = self
-            .app_state
-            .read(cx)
-            .sessions
-            .get(&self.connection_id)
-            .map(|s| s.session.clone())
-        else {
-            self.error_message = Some("Connection is disconnected.".to_string());
-            cx.notify();
-            return;
-        };
 
         self.loading_tabs.insert(tab);
         self.error_message = None;
         cx.notify();
 
+        let app_state = self.app_state.clone();
+        let conn_id = self.connection_id;
         let db = self.database.clone();
         match tab {
             DbObjectTab::Tables => {
-                let rx = TokioBridge::spawn(async move { session.list_tables(&db).await });
+                let db_op = db.clone();
+                let (_cancel, rx) = run_db_op(
+                    &app_state,
+                    conn_id,
+                    "Loading tables...",
+                    Some(db),
+                    RetryPolicy::ReconnectAndRetryOnce,
+                    None,
+                    move |session, _cancel| {
+                        let d = db_op.clone();
+                        async move { session.list_tables(&d).await }
+                    },
+                    cx,
+                );
                 cx.spawn(async move |this, cx| {
-                    let Ok(res) = rx.await else { return };
+                    let (res, _) = rx.await.unwrap_or_else(|_| {
+                        (
+                            Err(rbeaver_core::CoreError::ConnectionFailed(
+                                "Background object load was aborted".to_string(),
+                            )),
+                            std::time::Duration::ZERO,
+                        )
+                    });
                     let _ = this.update(cx, |panel, cx| {
                         panel.loading_tabs.remove(&tab);
                         match res {
@@ -294,9 +305,29 @@ impl DatabaseObjectViewerPanel {
                 .detach();
             }
             DbObjectTab::Views => {
-                let rx = TokioBridge::spawn(async move { session.list_views(&db).await });
+                let db_op = db.clone();
+                let (_cancel, rx) = run_db_op(
+                    &app_state,
+                    conn_id,
+                    "Loading views...",
+                    Some(db),
+                    RetryPolicy::ReconnectAndRetryOnce,
+                    None,
+                    move |session, _cancel| {
+                        let d = db_op.clone();
+                        async move { session.list_views(&d).await }
+                    },
+                    cx,
+                );
                 cx.spawn(async move |this, cx| {
-                    let Ok(res) = rx.await else { return };
+                    let (res, _) = rx.await.unwrap_or_else(|_| {
+                        (
+                            Err(rbeaver_core::CoreError::ConnectionFailed(
+                                "Background object load was aborted".to_string(),
+                            )),
+                            std::time::Duration::ZERO,
+                        )
+                    });
                     let _ = this.update(cx, |panel, cx| {
                         panel.loading_tabs.remove(&tab);
                         match res {
@@ -309,10 +340,29 @@ impl DatabaseObjectViewerPanel {
                 .detach();
             }
             DbObjectTab::Indexes => {
-                let rx =
-                    TokioBridge::spawn(async move { session.list_database_indexes(&db).await });
+                let db_op = db.clone();
+                let (_cancel, rx) = run_db_op(
+                    &app_state,
+                    conn_id,
+                    "Loading indexes...",
+                    Some(db),
+                    RetryPolicy::ReconnectAndRetryOnce,
+                    None,
+                    move |session, _cancel| {
+                        let d = db_op.clone();
+                        async move { session.list_database_indexes(&d).await }
+                    },
+                    cx,
+                );
                 cx.spawn(async move |this, cx| {
-                    let Ok(res) = rx.await else { return };
+                    let (res, _) = rx.await.unwrap_or_else(|_| {
+                        (
+                            Err(rbeaver_core::CoreError::ConnectionFailed(
+                                "Background object load was aborted".to_string(),
+                            )),
+                            std::time::Duration::ZERO,
+                        )
+                    });
                     let _ = this.update(cx, |panel, cx| {
                         panel.loading_tabs.remove(&tab);
                         match res {
@@ -325,9 +375,29 @@ impl DatabaseObjectViewerPanel {
                 .detach();
             }
             DbObjectTab::Procedures => {
-                let rx = TokioBridge::spawn(async move { session.list_routines(&db).await });
+                let db_op = db.clone();
+                let (_cancel, rx) = run_db_op(
+                    &app_state,
+                    conn_id,
+                    "Loading routines...",
+                    Some(db),
+                    RetryPolicy::ReconnectAndRetryOnce,
+                    None,
+                    move |session, _cancel| {
+                        let d = db_op.clone();
+                        async move { session.list_routines(&d).await }
+                    },
+                    cx,
+                );
                 cx.spawn(async move |this, cx| {
-                    let Ok(res) = rx.await else { return };
+                    let (res, _) = rx.await.unwrap_or_else(|_| {
+                        (
+                            Err(rbeaver_core::CoreError::ConnectionFailed(
+                                "Background object load was aborted".to_string(),
+                            )),
+                            std::time::Duration::ZERO,
+                        )
+                    });
                     let _ = this.update(cx, |panel, cx| {
                         panel.loading_tabs.remove(&tab);
                         match res {
@@ -340,9 +410,29 @@ impl DatabaseObjectViewerPanel {
                 .detach();
             }
             DbObjectTab::Sequences => {
-                let rx = TokioBridge::spawn(async move { session.list_sequences(&db).await });
+                let db_op = db.clone();
+                let (_cancel, rx) = run_db_op(
+                    &app_state,
+                    conn_id,
+                    "Loading sequences...",
+                    Some(db),
+                    RetryPolicy::ReconnectAndRetryOnce,
+                    None,
+                    move |session, _cancel| {
+                        let d = db_op.clone();
+                        async move { session.list_sequences(&d).await }
+                    },
+                    cx,
+                );
                 cx.spawn(async move |this, cx| {
-                    let Ok(res) = rx.await else { return };
+                    let (res, _) = rx.await.unwrap_or_else(|_| {
+                        (
+                            Err(rbeaver_core::CoreError::ConnectionFailed(
+                                "Background object load was aborted".to_string(),
+                            )),
+                            std::time::Duration::ZERO,
+                        )
+                    });
                     let _ = this.update(cx, |panel, cx| {
                         panel.loading_tabs.remove(&tab);
                         match res {
@@ -355,10 +445,29 @@ impl DatabaseObjectViewerPanel {
                 .detach();
             }
             DbObjectTab::Triggers => {
-                let rx =
-                    TokioBridge::spawn(async move { session.list_triggers(&db, None).await });
+                let db_op = db.clone();
+                let (_cancel, rx) = run_db_op(
+                    &app_state,
+                    conn_id,
+                    "Loading triggers...",
+                    Some(db),
+                    RetryPolicy::ReconnectAndRetryOnce,
+                    None,
+                    move |session, _cancel| {
+                        let d = db_op.clone();
+                        async move { session.list_triggers(&d, None).await }
+                    },
+                    cx,
+                );
                 cx.spawn(async move |this, cx| {
-                    let Ok(res) = rx.await else { return };
+                    let (res, _) = rx.await.unwrap_or_else(|_| {
+                        (
+                            Err(rbeaver_core::CoreError::ConnectionFailed(
+                                "Background object load was aborted".to_string(),
+                            )),
+                            std::time::Duration::ZERO,
+                        )
+                    });
                     let _ = this.update(cx, |panel, cx| {
                         panel.loading_tabs.remove(&tab);
                         match res {
@@ -371,9 +480,29 @@ impl DatabaseObjectViewerPanel {
                 .detach();
             }
             DbObjectTab::Events => {
-                let rx = TokioBridge::spawn(async move { session.list_events(&db).await });
+                let db_op = db.clone();
+                let (_cancel, rx) = run_db_op(
+                    &app_state,
+                    conn_id,
+                    "Loading events...",
+                    Some(db),
+                    RetryPolicy::ReconnectAndRetryOnce,
+                    None,
+                    move |session, _cancel| {
+                        let d = db_op.clone();
+                        async move { session.list_events(&d).await }
+                    },
+                    cx,
+                );
                 cx.spawn(async move |this, cx| {
-                    let Ok(res) = rx.await else { return };
+                    let (res, _) = rx.await.unwrap_or_else(|_| {
+                        (
+                            Err(rbeaver_core::CoreError::ConnectionFailed(
+                                "Background object load was aborted".to_string(),
+                            )),
+                            std::time::Duration::ZERO,
+                        )
+                    });
                     let _ = this.update(cx, |panel, cx| {
                         panel.loading_tabs.remove(&tab);
                         match res {
@@ -386,9 +515,29 @@ impl DatabaseObjectViewerPanel {
                 .detach();
             }
             DbObjectTab::Source => {
-                let rx = TokioBridge::spawn(async move { session.database_ddl(&db).await });
+                let db_op = db.clone();
+                let (_cancel, rx) = run_db_op(
+                    &app_state,
+                    conn_id,
+                    "Loading DDL...",
+                    Some(db),
+                    RetryPolicy::ReconnectAndRetryOnce,
+                    None,
+                    move |session, _cancel| {
+                        let d = db_op.clone();
+                        async move { session.database_ddl(&d).await }
+                    },
+                    cx,
+                );
                 cx.spawn_in(window, async move |this, cx| {
-                    let Ok(res) = rx.await else { return };
+                    let (res, _) = rx.await.unwrap_or_else(|_| {
+                        (
+                            Err(rbeaver_core::CoreError::ConnectionFailed(
+                                "Background object load was aborted".to_string(),
+                            )),
+                            std::time::Duration::ZERO,
+                        )
+                    });
                     let _ = this.update_in(cx, |panel, window, cx| {
                         panel.loading_tabs.remove(&tab);
                         match res {

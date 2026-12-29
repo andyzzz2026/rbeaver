@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate, load_secret_key};
@@ -38,6 +39,7 @@ pub struct SshTunnel {
     remote_port: u16,
     session: Arc<client::Handle<SshClientHandler>>,
     cancel: CancellationToken,
+    closed_flag: Arc<AtomicBool>,
     listener_task: Option<JoinHandle<()>>,
 }
 
@@ -82,9 +84,11 @@ impl SshTunnel {
 
         let session = Arc::new(session);
         let cancel = CancellationToken::new();
+        let closed_flag = Arc::new(AtomicBool::new(false));
 
         let task_session = Arc::clone(&session);
         let task_cancel = cancel.clone();
+        let task_closed_flag = Arc::clone(&closed_flag);
         let target_host = remote_host.to_string();
         let target_port = remote_port;
 
@@ -106,23 +110,38 @@ impl SshTunnel {
                         let _ = tcp_stream.set_nodelay(true);
                         let forward_session = Arc::clone(&task_session);
                         let forward_cancel = task_cancel.clone();
+                        let forward_closed = Arc::clone(&task_closed_flag);
                         let forward_host = target_host.clone();
 
                         tokio::spawn(async move {
-                            let channel = match forward_session
-                                .channel_open_direct_tcpip(
+                            let channel = match tokio::time::timeout(
+                                Duration::from_secs(15),
+                                forward_session.channel_open_direct_tcpip(
                                     forward_host,
                                     u32::from(target_port),
                                     peer_addr.ip().to_string(),
                                     u32::from(peer_addr.port()),
-                                )
-                                .await
+                                ),
+                            )
+                            .await
                             {
-                                Ok(ch) => ch,
-                                Err(err) => {
+                                Ok(Ok(ch)) => ch,
+                                Ok(Err(err)) => {
                                     tracing::warn!(
                                         "SSH direct-tcpip open failed for {peer_addr}: {err}"
                                     );
+                                    if forward_session.is_closed() {
+                                        forward_closed.store(true, Ordering::Release);
+                                    }
+                                    return;
+                                }
+                                Err(_) => {
+                                    tracing::warn!(
+                                        "SSH direct-tcpip open timed out after 15s for {peer_addr}"
+                                    );
+                                    if forward_session.is_closed() {
+                                        forward_closed.store(true, Ordering::Release);
+                                    }
                                     return;
                                 }
                             };
@@ -135,6 +154,9 @@ impl SshTunnel {
                                         tracing::debug!(
                                             "SSH tunnel stream closed for {peer_addr}: {err}"
                                         );
+                                        if forward_session.is_closed() {
+                                            forward_closed.store(true, Ordering::Release);
+                                        }
                                     }
                                 }
                             }
@@ -142,6 +164,7 @@ impl SshTunnel {
                     }
                 }
             }
+            task_closed_flag.store(true, Ordering::Release);
         });
 
         Ok(Self {
@@ -150,6 +173,7 @@ impl SshTunnel {
             remote_port,
             session,
             cancel,
+            closed_flag,
             listener_task: Some(listener_task),
         })
     }
@@ -174,8 +198,21 @@ impl SshTunnel {
         self.remote_port
     }
 
+    /// Returns a lock-free handle reflecting whether this SSH tunnel has closed.
+    pub fn closed_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.closed_flag)
+    }
+
+    /// Returns `true` if the local listener stopped or the underlying SSH session closed.
+    pub fn is_closed(&self) -> bool {
+        self.closed_flag.load(Ordering::Acquire)
+            || self.cancel.is_cancelled()
+            || self.session.is_closed()
+    }
+
     /// Gracefully stops the local listener and disconnects the SSH session.
     pub async fn close(mut self) -> CoreResult<()> {
+        self.closed_flag.store(true, Ordering::Release);
         self.cancel.cancel();
         if let Some(handle) = self.listener_task.take() {
             handle.abort();
@@ -191,6 +228,7 @@ impl SshTunnel {
 
 impl Drop for SshTunnel {
     fn drop(&mut self) {
+        self.closed_flag.store(true, Ordering::Release);
         self.cancel.cancel();
         if let Some(handle) = self.listener_task.take() {
             handle.abort();

@@ -8,14 +8,21 @@ use std::time::Instant;
 use chrono::{Local, Utc};
 use gpui_kit::*;
 use rbeaver_core::{
-    ConnectionConfig, ConnectionSecrets, DatabaseDriver, DatabaseInfo, DatabaseSession, EngineKind,
-    EnvironmentTag, KeywordCaseMode, MetadataCatalogCache, TransactionMode, TransactionState,
+    ConnectionConfig, ConnectionSecrets, CoreError, DatabaseDriver, DatabaseInfo, DatabaseSession,
+    EngineKind, EnvironmentTag, KeywordCaseMode, MetadataCatalogCache, TransactionMode,
+    TransactionState,
 };
 use rbeaver_driver_mysql::MySqlDriver;
 use rbeaver_driver_postgres::PostgresDriver;
 use rbeaver_storage::{KeyringSecretStore, LocalStore, SecretStore};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::pipeline::{
+    OperationTracker, PipelineEvent, ReconnectCoordinator, RetryPolicy, adaptive_timer_interval,
+    run_db_op,
+};
 use crate::sql_editor::SqlEditorPanel;
 use crate::tokio_bridge::TokioBridge;
 
@@ -99,7 +106,12 @@ pub struct AppState {
     pub active_connection_id: Option<Uuid>,
     pub status_message: SharedString,
     pub last_latency_ms: Option<u64>,
-    pub memory_mb: Option<f64>,
+    /// Live foreground DB operations displayed in the bottom status bar.
+    pub operations: OperationTracker,
+    timer_running: bool,
+    /// Shared per-connection coalesced reconnect coordinator and session registry.
+    pub pipeline_coordinator: Arc<ReconnectCoordinator>,
+    pipeline_rx: Option<mpsc::UnboundedReceiver<PipelineEvent>>,
     /// Shared per-connection lazy LRU metadata cache for SQL IntelliSense.
     pub catalog_cache: Arc<RwLock<MetadataCatalogCache>>,
     /// Global user preference for SQL keyword casing in autocomplete.
@@ -110,6 +122,7 @@ impl EventEmitter<AppStateEvent> for AppState {}
 
 impl AppState {
     pub fn new() -> Self {
+        let (coordinator, rx) = ReconnectCoordinator::new();
         Self {
             connections: Vec::new(),
             sessions: HashMap::new(),
@@ -117,10 +130,180 @@ impl AppState {
             active_connection_id: None,
             status_message: "Ready".into(),
             last_latency_ms: None,
-            memory_mb: current_process_memory_mb(),
+            operations: OperationTracker::new(),
+            timer_running: false,
+            pipeline_coordinator: Arc::new(coordinator),
+            pipeline_rx: Some(rx),
             catalog_cache: Arc::new(RwLock::new(MetadataCatalogCache::default())),
             completion_case_mode: KeywordCaseMode::MatchTyped,
         }
+    }
+
+    /// Starts the single async pump bridging background pipeline events into `AppState`.
+    pub fn start_pipeline_pump(&mut self, cx: &mut Context<Self>) {
+        let Some(mut rx) = self.pipeline_rx.take() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            // `tokio::sync::mpsc::UnboundedReceiver::recv` is purely waker-driven and
+            // runs cleanly on GPUI's async executor without extra dependencies.
+            while let Some(ev) = rx.recv().await {
+                if this
+                    .update(cx, |state, cx| state.apply_pipeline_event(ev, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn apply_pipeline_event(&mut self, event: PipelineEvent, cx: &mut Context<Self>) {
+        match event {
+            PipelineEvent::PhaseChanged { op_id, label } => {
+                if self.operations.set_label(op_id, label) {
+                    cx.notify();
+                }
+            }
+            PipelineEvent::SessionConnected {
+                connection_id,
+                session,
+                server_version,
+                latency_ms,
+                active_database,
+                databases,
+            } => {
+                self.connecting.remove(&connection_id);
+                self.last_latency_ms = Some(latency_ms);
+                if let Ok(mut cache) = self.catalog_cache.write() {
+                    cache
+                        .get_or_create(connection_id)
+                        .set_databases(databases.clone());
+                }
+                let conn_name = self
+                    .find_connection(connection_id)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_default();
+                let existing_txn = self
+                    .sessions
+                    .get(&connection_id)
+                    .map(|s| s.txn.clone());
+                let txn = match existing_txn {
+                    // Fresh reconnect resets any previous in-flight manual txn state.
+                    Some(_) | None => TransactionState::new_auto(),
+                };
+                self.sessions.insert(
+                    connection_id,
+                    ActiveSession {
+                        session,
+                        server_version: server_version.clone(),
+                        latency_ms,
+                        active_database,
+                        txn,
+                        databases: databases.clone(),
+                    },
+                );
+                self.status_message =
+                    format!("Connected to '{conn_name}' ({latency_ms} ms) • {server_version}")
+                        .into();
+                cx.emit(AppStateEvent::SessionConnected {
+                    connection_id,
+                    databases,
+                });
+                cx.emit(AppStateEvent::ActiveSelectionChanged);
+                cx.notify();
+            }
+            PipelineEvent::SessionError {
+                connection_id,
+                message,
+            } => {
+                self.connecting.remove(&connection_id);
+                let conn_name = self
+                    .find_connection(connection_id)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_default();
+                self.status_message = format!("Connect failed ({conn_name}): {message}").into();
+                cx.emit(AppStateEvent::SessionError {
+                    connection_id,
+                    message,
+                });
+                cx.emit(AppStateEvent::StatusUpdated);
+                cx.notify();
+            }
+            PipelineEvent::Finished { op_id, elapsed } => {
+                if self.operations.finish(op_id, elapsed) {
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    pub fn register_operation(
+        &mut self,
+        connection_id: Uuid,
+        label: impl Into<SharedString>,
+        cancel: CancellationToken,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        let op_id = self.operations.register(connection_id, label, cancel);
+        self.ensure_adaptive_timer(cx);
+        cx.notify();
+        op_id
+    }
+
+    pub fn cancel_current_operation(&mut self, cx: &mut Context<Self>) {
+        if self.operations.mark_cancelling(None) {
+            self.status_message = "Cancelling operation...".into();
+            cx.emit(AppStateEvent::StatusUpdated);
+            cx.notify();
+        }
+    }
+
+    fn ensure_adaptive_timer(&mut self, cx: &mut Context<Self>) {
+        if self.timer_running {
+            return;
+        }
+        self.timer_running = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                let next_sleep = this
+                    .update(cx, |state, _| {
+                        state
+                            .operations
+                            .current()
+                            .map(|op| adaptive_timer_interval(op.started_at.elapsed()))
+                    })
+                    .ok()
+                    .flatten();
+
+                let Some(interval) = next_sleep else {
+                    let _ = this.update(cx, |state, _| {
+                        state.timer_running = false;
+                    });
+                    break;
+                };
+
+                cx.background_executor().timer(interval).await;
+
+                let keep_going = this
+                    .update(cx, |state, cx| {
+                        if state.operations.is_empty() {
+                            state.timer_running = false;
+                            false
+                        } else {
+                            cx.notify();
+                            true
+                        }
+                    })
+                    .unwrap_or(false);
+
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn set_completion_case_mode(&mut self, mode: KeywordCaseMode, cx: &mut Context<Self>) {
@@ -135,11 +318,6 @@ impl AppState {
         if let Ok(mut cache) = self.catalog_cache.write() {
             cache.invalidate_database(connection_id, database);
         }
-    }
-
-    pub fn refresh_memory(&mut self, cx: &mut Context<Self>) {
-        self.memory_mb = current_process_memory_mb();
-        cx.notify();
     }
 
     pub fn active_connection(&self) -> Option<&ConnectionConfig> {
@@ -336,12 +514,16 @@ impl AppState {
 
     /// Deletes a connection from SQLite and OS Keyring (closing any active session first).
     pub fn delete_connection(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        self.operations.cancel_for_connection(id);
+        self.pipeline_coordinator.schedule_remove(id);
         if let Ok(mut cache) = self.catalog_cache.write() {
             cache.invalidate_connection(id);
         }
         if let Some(active) = self.sessions.remove(&id) {
             let session = active.session;
+            let coordinator = self.pipeline_coordinator.clone();
             let _ = TokioBridge::spawn(async move {
+                let _ = coordinator.remove_session(id).await;
                 let _ = session.close().await;
             });
             cx.emit(AppStateEvent::SessionDisconnected(id));
@@ -386,9 +568,15 @@ impl AppState {
         .detach();
     }
 
-    /// Connects to a saved profile asynchronously via `TokioBridge` and fetches its databases.
+    /// Connects to a saved profile asynchronously through the unified pipeline coordinator
+    /// so it supports bottom-bar timer, Cancel button, and coalesced reconnects.
     pub fn connect(&mut self, id: Uuid, cx: &mut Context<Self>) {
-        if self.sessions.contains_key(&id) || self.connecting.contains(&id) {
+        if self
+            .sessions
+            .get(&id)
+            .is_some_and(|s| !s.session.is_closed())
+            || self.connecting.contains(&id)
+        {
             self.set_active_connection(Some(id), cx);
             return;
         }
@@ -399,89 +587,39 @@ impl AppState {
         self.connecting.insert(id);
         self.active_connection_id = Some(id);
         self.status_message = format!("Connecting to '{}'...", config.name).into();
+        let cancel = CancellationToken::new();
+        let op_id = self.register_operation(id, "Connecting...", cancel.clone(), cx);
+        let coordinator = self.pipeline_coordinator.clone();
         cx.emit(AppStateEvent::ActiveSelectionChanged);
         cx.emit(AppStateEvent::StatusUpdated);
         cx.notify();
 
         let rx = TokioBridge::spawn(async move {
             let started = Instant::now();
-            let secrets = tokio::task::spawn_blocking(move || {
-                let keyring = KeyringSecretStore::default();
-                keyring.get_secrets(id).unwrap_or_default()
-            })
-            .await
-            .unwrap_or_default();
-
-            let driver = driver_for_engine(config.engine);
-            let session = driver.connect(&config, &secrets).await?;
-            let latency_ms = started.elapsed().as_millis() as u64;
-            let server_version = session.server_version().to_owned();
-            let active_db = session
-                .active_database()
-                .await
-                .ok()
-                .flatten()
-                .or_else(|| config.default_database.clone());
-            let databases = session.list_databases().await.unwrap_or_default();
-            let session: Arc<dyn DatabaseSession> = Arc::from(session);
-            Ok::<_, rbeaver_core::CoreError>((
-                session,
-                server_version,
-                latency_ms,
-                active_db,
-                databases,
-            ))
+            let res = coordinator
+                .ensure_session(&config, None, None, Some(op_id), &cancel)
+                .await;
+            let elapsed = started.elapsed();
+            coordinator.emit(PipelineEvent::Finished { op_id, elapsed });
+            res
         });
 
         cx.spawn(async move |this, cx| {
-            let Ok(result) = rx.await else {
-                return;
-            };
+            let result = rx.await.unwrap_or_else(|_| {
+                Err(CoreError::ConnectionFailed(
+                    "Connection task was aborted unexpectedly".to_string(),
+                ))
+            });
             let _ = this.update(cx, |state, cx| {
                 state.connecting.remove(&id);
-                let conn_name = state
-                    .find_connection(id)
-                    .map(|c| c.name.clone())
-                    .unwrap_or_default();
-                match result {
-                    Ok((session, server_version, latency_ms, active_database, databases)) => {
-                        state.last_latency_ms = Some(latency_ms);
-                        if let Ok(mut cache) = state.catalog_cache.write() {
-                            cache.get_or_create(id).set_databases(databases.clone());
-                        }
-                        state.sessions.insert(
-                            id,
-                            ActiveSession {
-                                session,
-                                server_version: server_version.clone(),
-                                latency_ms,
-                                active_database,
-                                txn: TransactionState::new_auto(),
-                                databases: databases.clone(),
-                            },
-                        );
-                        state.status_message =
-                            format!("Connected to '{conn_name}' ({latency_ms} ms) • {server_version}")
-                                .into();
-                        state.memory_mb = current_process_memory_mb();
-                        cx.emit(AppStateEvent::SessionConnected {
-                            connection_id: id,
-                            databases,
-                        });
-                        cx.emit(AppStateEvent::ActiveSelectionChanged);
-                        cx.notify();
-                    }
-                    Err(err) => {
-                        let msg = err.to_string();
-                        tracing::warn!("Connection '{conn_name}' failed: {msg}");
-                        state.status_message = format!("Connect failed ({conn_name}): {msg}").into();
-                        cx.emit(AppStateEvent::SessionError {
-                            connection_id: id,
-                            message: msg,
-                        });
-                        cx.emit(AppStateEvent::StatusUpdated);
-                        cx.notify();
-                    }
+                if matches!(result, Err(CoreError::Cancelled)) {
+                    let conn_name = state
+                        .find_connection(id)
+                        .map(|c| c.name.clone())
+                        .unwrap_or_default();
+                    state.status_message = format!("Cancelled connecting to '{conn_name}'").into();
+                    cx.emit(AppStateEvent::StatusUpdated);
+                    cx.notify();
                 }
             });
         })
@@ -490,6 +628,8 @@ impl AppState {
 
     /// Closes an active session cleanly in the background.
     pub fn disconnect(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        self.operations.cancel_for_connection(id);
+        self.pipeline_coordinator.schedule_remove(id);
         if let Ok(mut cache) = self.catalog_cache.write() {
             cache.invalidate_connection(id);
         }
@@ -499,45 +639,64 @@ impl AppState {
                 .map(|c| c.name.clone())
                 .unwrap_or_default();
             let session = active.session;
+            let coordinator = self.pipeline_coordinator.clone();
             let _ = TokioBridge::spawn(async move {
+                let _ = coordinator.remove_session(id).await;
                 let _ = session.close().await;
             });
             self.status_message = format!("Disconnected from '{conn_name}'").into();
-            self.memory_mb = current_process_memory_mb();
             cx.emit(AppStateEvent::SessionDisconnected(id));
             cx.emit(AppStateEvent::ActiveSelectionChanged);
             cx.notify();
         }
     }
 
-    /// Switches the active database/schema for a connected session.
+    /// Switches the active database/schema for a connected (or auto-reconnected) session.
     pub fn set_active_database(&mut self, id: Uuid, database: String, cx: &mut Context<Self>) {
-        let Some(active) = self.sessions.get(&id) else {
-            return;
-        };
-        let session = active.session.clone();
+        let app_state = cx.entity();
         let db_clone = database.clone();
+        let coordinator = self.pipeline_coordinator.clone();
         self.set_status(format!("Switching active database to '{database}'..."), cx);
 
-        let rx = TokioBridge::spawn(async move {
-            let started = Instant::now();
-            session.set_active_database(&db_clone).await?;
-            Ok::<u64, rbeaver_core::CoreError>(started.elapsed().as_millis() as u64)
-        });
+        let (_cancel, rx) = run_db_op(
+            &app_state,
+            id,
+            "Switching database...",
+            None,
+            RetryPolicy::ReconnectAndRetryOnce,
+            None,
+            move |session, _cancel| {
+                let db = db_clone.clone();
+                let coord = coordinator.clone();
+                async move {
+                    session.set_active_database(&db).await?;
+                    coord.update_active_database(id, db).await;
+                    Ok(())
+                }
+            },
+            cx,
+        );
 
         cx.spawn(async move |this, cx| {
-            let Ok(result) = rx.await else {
+            let Ok((result, elapsed)) = rx.await else {
                 return;
             };
+            let ms = elapsed.as_millis() as u64;
             let _ = this.update(cx, |state, cx| match result {
-                Ok(ms) => {
+                Ok(()) => {
                     if let Some(active) = state.sessions.get_mut(&id) {
                         active.active_database = Some(database.clone());
                         active.latency_ms = ms;
                     }
                     state.last_latency_ms = Some(ms);
-                    state.status_message = format!("Active database set to '{database}' ({ms} ms)").into();
+                    state.status_message =
+                        format!("Active database set to '{database}' ({ms} ms)").into();
                     cx.emit(AppStateEvent::ActiveSelectionChanged);
+                    cx.notify();
+                }
+                Err(CoreError::Cancelled) => {
+                    state.status_message = "Database switch cancelled".into();
+                    cx.emit(AppStateEvent::StatusUpdated);
                     cx.notify();
                 }
                 Err(err) => {
@@ -632,14 +791,20 @@ impl AppState {
 
     /// Toggles auto-commit mode on the active session.
     pub fn set_auto_commit(&mut self, id: Uuid, enabled: bool, cx: &mut Context<Self>) {
-        let Some(active) = self.sessions.get(&id) else {
-            return;
-        };
-        let session = active.session.clone();
-        let rx = TokioBridge::spawn(async move { session.set_auto_commit(enabled).await });
+        let app_state = cx.entity();
+        let (_cancel, rx) = run_db_op(
+            &app_state,
+            id,
+            "Updating transaction mode...",
+            None,
+            RetryPolicy::NoRetryInManualTxn,
+            None,
+            move |session, _cancel| async move { session.set_auto_commit(enabled).await },
+            cx,
+        );
 
         cx.spawn(async move |this, cx| {
-            let Ok(result) = rx.await else {
+            let Ok((result, _)) = rx.await else {
                 return;
             };
             let _ = this.update(cx, |state, cx| match result {
@@ -681,14 +846,20 @@ impl AppState {
         then: Option<PendingTxnAction>,
         cx: &mut Context<Self>,
     ) {
-        let Some(active) = self.sessions.get(&id) else {
-            return;
-        };
-        let session = active.session.clone();
-        let rx = TokioBridge::spawn(async move { session.commit().await });
+        let app_state = cx.entity();
+        let (_cancel, rx) = run_db_op(
+            &app_state,
+            id,
+            "Committing transaction...",
+            None,
+            RetryPolicy::NoRetryInManualTxn,
+            None,
+            move |session, _cancel| async move { session.commit().await },
+            cx,
+        );
 
         cx.spawn(async move |this, cx| {
-            let Ok(result) = rx.await else {
+            let Ok((result, _)) = rx.await else {
                 return;
             };
             let _ = this.update(cx, |state, cx| match result {
@@ -730,14 +901,20 @@ impl AppState {
         then: Option<PendingTxnAction>,
         cx: &mut Context<Self>,
     ) {
-        let Some(active) = self.sessions.get(&id) else {
-            return;
-        };
-        let session = active.session.clone();
-        let rx = TokioBridge::spawn(async move { session.rollback().await });
+        let app_state = cx.entity();
+        let (_cancel, rx) = run_db_op(
+            &app_state,
+            id,
+            "Rolling back transaction...",
+            None,
+            RetryPolicy::NoRetryInManualTxn,
+            None,
+            move |session, _cancel| async move { session.rollback().await },
+            cx,
+        );
 
         cx.spawn(async move |this, cx| {
-            let Ok(result) = rx.await else {
+            let Ok((result, _)) = rx.await else {
                 return;
             };
             let _ = this.update(cx, |state, cx| match result {
@@ -827,65 +1004,9 @@ pub fn local_timezone_label() -> String {
     format!("GMT{sign}{hours:02}:{mins:02}")
 }
 
-/// Returns the current process working set (RAM usage) in MiB.
-pub fn current_process_memory_mb() -> Option<f64> {
-    #[cfg(windows)]
-    {
-        #[repr(C)]
-        #[allow(non_snake_case)]
-        struct ProcessMemoryCounters {
-            cb: u32,
-            PageFaultCount: u32,
-            PeakWorkingSetSize: usize,
-            WorkingSetSize: usize,
-            QuotaPeakPagedPoolUsage: usize,
-            QuotaPagedPoolUsage: usize,
-            QuotaPeakNonPagedPoolUsage: usize,
-            QuotaNonPagedPoolUsage: usize,
-            PagefileUsage: usize,
-            PeakPagefileUsage: usize,
-        }
-
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GetCurrentProcess() -> *mut std::ffi::c_void;
-            fn K32GetProcessMemoryInfo(
-                process: *mut std::ffi::c_void,
-                ppsmemCounters: *mut ProcessMemoryCounters,
-                cb: u32,
-            ) -> i32;
-        }
-
-        unsafe {
-            let mut counters: ProcessMemoryCounters = std::mem::zeroed();
-            counters.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
-            if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) != 0 {
-                return Some(counters.WorkingSetSize as f64 / (1024.0 * 1024.0));
-            }
-        }
-        None
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
-        let rss_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
-        let bytes = rss_pages.saturating_mul(4096);
-        Some(bytes as f64 / (1024.0 * 1024.0))
-    }
-
-    #[cfg(not(any(windows, target_os = "linux")))]
-    {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        current_process_memory_mb, driver_for_engine, duplicate_connection_config,
-        local_timezone_label,
-    };
+    use super::{driver_for_engine, duplicate_connection_config, local_timezone_label};
     use rbeaver_core::{ConnectionConfig, EngineKind};
 
     #[test]
@@ -913,14 +1034,5 @@ mod tests {
         let tz = local_timezone_label();
         assert!(tz.starts_with("GMT+") || tz.starts_with("GMT-"));
         assert_eq!(tz.len(), 9);
-    }
-
-    #[test]
-    fn memory_usage_reads_on_windows() {
-        #[cfg(windows)]
-        {
-            let mb = current_process_memory_mb().expect("Windows process memory should be readable");
-            assert!(mb > 0.0 && mb < 10_000.0);
-        }
     }
 }

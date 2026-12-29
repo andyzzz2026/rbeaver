@@ -373,6 +373,174 @@ fn append_limit_offset(out: &mut String, limit: Option<usize>, offset: Option<u6
     }
 }
 
+/// Result of attempting to inject a server-side `LIMIT (fetch_limit + 1)` into an
+/// unbounded read-only `SELECT` query so the database never streams millions of rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundedQuerySql {
+    /// Final SQL text to execute on the database server.
+    pub sql: String,
+    /// `true` if a `LIMIT` clause was appended by RBeaver.
+    pub limit_applied: bool,
+    /// `true` if `request.offset` was pushed down into SQL `OFFSET` (so the driver
+    /// must NOT skip `offset` rows a second time while streaming).
+    pub offset_applied: bool,
+}
+
+/// Appends `\nLIMIT <fetch_limit + 1>` (and optional `OFFSET <offset>`) to a read-only
+/// `SELECT` or `WITH ... SELECT` statement that has no top-level `LIMIT`/`FETCH`/`INTO`/`FOR`/`LOCK`.
+///
+/// Leaving `fetch_limit == 0` or `fetch_limit == usize::MAX` skips rewriting.
+/// Queries that already specify a top-level `LIMIT`, mutating statements/CTEs, `SHOW`,
+/// `EXPLAIN`, `DESCRIBE`, `CALL`, etc. are returned untouched.
+pub fn apply_fetch_limit_if_unbounded(
+    sql: &str,
+    _engine: EngineKind,
+    fetch_limit: usize,
+    offset: Option<u64>,
+) -> BoundedQuerySql {
+    if fetch_limit == 0 || fetch_limit == usize::MAX {
+        return BoundedQuerySql {
+            sql: sql.to_string(),
+            limit_applied: false,
+            offset_applied: false,
+        };
+    }
+
+    let trimmed = strip_trailing_semicolon(sql);
+    let Some((first_kw, _)) = next_sql_keyword(trimmed) else {
+        return BoundedQuerySql {
+            sql: sql.to_string(),
+            limit_applied: false,
+            offset_applied: false,
+        };
+    };
+
+    if first_kw != "SELECT" && first_kw != "WITH" {
+        return BoundedQuerySql {
+            sql: sql.to_string(),
+            limit_applied: false,
+            offset_applied: false,
+        };
+    }
+
+    if is_mutating_statement(trimmed) {
+        return BoundedQuerySql {
+            sql: sql.to_string(),
+            limit_applied: false,
+            offset_applied: false,
+        };
+    }
+
+    // Scan top-level tokens (paren_depth == 0) to verify there is no existing
+    // LIMIT / FETCH / INTO / FOR / LOCK clause.
+    let bytes = trimmed.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut paren_depth = 0usize;
+
+    while i < len {
+        i = skip_ws_and_comments(bytes, i);
+        if i >= len {
+            break;
+        }
+        match bytes[i] {
+            b'\'' => i = skip_quoted(bytes, i, b'\''),
+            b'"' => i = skip_quoted(bytes, i, b'"'),
+            b'`' => i = skip_backtick(bytes, i),
+            b'$' => {
+                if let Some(end) = try_skip_dollar_quoted(bytes, i) {
+                    i = end;
+                } else {
+                    i += 1;
+                }
+            }
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+            }
+            c if paren_depth == 0 && (c.is_ascii_alphabetic() || c == b'_') => {
+                let start = i;
+                let mut end = i + 1;
+                while end < len && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                    end += 1;
+                }
+                let kw = trimmed[start..end].to_ascii_uppercase();
+                if matches!(kw.as_str(), "LIMIT" | "FETCH" | "INTO" | "FOR" | "LOCK") {
+                    return BoundedQuerySql {
+                        sql: sql.to_string(),
+                        limit_applied: false,
+                        offset_applied: false,
+                    };
+                }
+                i = end;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    let sql_limit = fetch_limit.saturating_add(1);
+    let mut out = String::with_capacity(trimmed.len() + 32);
+    out.push_str(trimmed);
+    out.push_str(&format!("\nLIMIT {sql_limit}"));
+    let effective_offset = offset.filter(|&o| o > 0);
+    let offset_applied = if let Some(off) = effective_offset {
+        out.push_str(&format!(" OFFSET {off}"));
+        true
+    } else {
+        false
+    };
+
+    BoundedQuerySql {
+        sql: out,
+        limit_applied: true,
+        offset_applied,
+    }
+}
+
+/// Returns `true` if executing `sql` mutates connection-scoped session or transaction
+/// state and must therefore run on the dedicated pinned `tx_conn` rather than a shared pool.
+pub fn requires_pinned_session(sql: &str) -> bool {
+    let Some((first_kw, rest)) = next_sql_keyword(sql) else {
+        return false;
+    };
+    match first_kw.as_str() {
+        "BEGIN" | "START" | "COMMIT" | "ROLLBACK" | "SAVEPOINT" | "RELEASE" | "SET" | "RESET"
+        | "DISCARD" | "USE" | "LOCK" | "UNLOCK" | "PREPARE" | "EXECUTE" | "DEALLOCATE"
+        | "DECLARE" | "FETCH" | "MOVE" | "CLOSE" => true,
+        "CREATE" => next_sql_keyword(rest)
+            .is_some_and(|(next_kw, _)| next_kw == "TEMP" || next_kw == "TEMPORARY"),
+        _ => false,
+    }
+}
+
+/// Detects whether a SQL statement explicitly opens (`Some(true)`) or closes (`Some(false)`)
+/// a transaction block. `ROLLBACK TO [SAVEPOINT] ...` does NOT end the outer transaction.
+pub fn transaction_boundary_transition(sql: &str) -> Option<bool> {
+    let (first_kw, rest) = next_sql_keyword(sql)?;
+    match first_kw.as_str() {
+        "BEGIN" => Some(true),
+        "START" => next_sql_keyword(rest)
+            .filter(|(kw, _)| kw == "TRANSACTION")
+            .map(|_| true),
+        "COMMIT" => Some(false),
+        "ROLLBACK" => {
+            if let Some((next_kw, _)) = next_sql_keyword(rest)
+                && (next_kw == "TO" || next_kw == "SAVEPOINT")
+            {
+                return None;
+            }
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
 struct SimpleSelectClauses {
     /// `(where_kw_start, where_body_start)`
     where_clause: Option<(usize, usize)>,
@@ -1297,5 +1465,113 @@ mod format_and_error_tests {
         assert_eq!(loc.char_position, Some(18));
 
         assert_eq!(extract_error_location("connection reset by peer"), None);
+    }
+
+    #[test]
+    fn bounds_unbounded_select_and_preserves_explicit_limits() {
+        let b1 = apply_fetch_limit_if_unbounded(
+            "SELECT * FROM `seeker`.`seeker`;",
+            EngineKind::MySql,
+            200,
+            None,
+        );
+        assert!(b1.limit_applied);
+        assert!(!b1.offset_applied);
+        assert_eq!(b1.sql, "SELECT * FROM `seeker`.`seeker`\nLIMIT 201");
+
+        // Trailing line comment must not swallow LIMIT
+        let b_comment = apply_fetch_limit_if_unbounded(
+            "SELECT * FROM seeker.seeker -- huge table",
+            EngineKind::MySql,
+            200,
+            Some(400),
+        );
+        assert!(b_comment.limit_applied);
+        assert!(b_comment.offset_applied);
+        assert_eq!(
+            b_comment.sql,
+            "SELECT * FROM seeker.seeker -- huge table\nLIMIT 201 OFFSET 400"
+        );
+
+        // Explicit top-level LIMIT is preserved untouched
+        let b2 = apply_fetch_limit_if_unbounded(
+            "SELECT * FROM users LIMIT 50",
+            EngineKind::MySql,
+            200,
+            None,
+        );
+        assert!(!b2.limit_applied);
+        assert_eq!(b2.sql, "SELECT * FROM users LIMIT 50");
+
+        // FETCH FIRST is preserved untouched
+        let b_fetch = apply_fetch_limit_if_unbounded(
+            "SELECT * FROM users FETCH FIRST 10 ROWS ONLY",
+            EngineKind::PostgreSql,
+            200,
+            None,
+        );
+        assert!(!b_fetch.limit_applied);
+
+        // Subquery LIMIT inside parentheses does NOT prevent outer LIMIT
+        let b_cte = apply_fetch_limit_if_unbounded(
+            "WITH top_u AS (SELECT id FROM users LIMIT 10) SELECT * FROM top_u",
+            EngineKind::PostgreSql,
+            200,
+            None,
+        );
+        assert!(b_cte.limit_applied);
+        assert!(b_cte.sql.ends_with("\nLIMIT 201"));
+
+        // Mutating CTE, FOR UPDATE, INTO, SHOW, EXPLAIN, CALL are never rewritten
+        for sql in [
+            "WITH d AS (SELECT 1) DELETE FROM users WHERE id = 1",
+            "SELECT * FROM users FOR UPDATE",
+            "SELECT * INTO OUTFILE '/tmp/a' FROM users",
+            "SHOW TABLES",
+            "EXPLAIN SELECT * FROM users",
+            "CALL my_proc()",
+            "UPDATE users SET active = 1",
+        ] {
+            let res = apply_fetch_limit_if_unbounded(sql, EngineKind::MySql, 200, None);
+            assert!(!res.limit_applied, "should not rewrite: {sql}");
+            assert_eq!(res.sql, sql);
+        }
+
+        // usize::MAX skips rewriting
+        let b_max = apply_fetch_limit_if_unbounded(
+            "SELECT * FROM users",
+            EngineKind::MySql,
+            usize::MAX,
+            None,
+        );
+        assert!(!b_max.limit_applied);
+    }
+
+    #[test]
+    fn identifies_pinned_session_and_tx_boundaries() {
+        assert!(requires_pinned_session("BEGIN"));
+        assert!(requires_pinned_session("START TRANSACTION"));
+        assert!(requires_pinned_session("COMMIT"));
+        assert!(requires_pinned_session("ROLLBACK"));
+        assert!(requires_pinned_session("ROLLBACK TO SAVEPOINT sp1"));
+        assert!(requires_pinned_session("SET autocommit = 0"));
+        assert!(requires_pinned_session("CREATE TEMPORARY TABLE tmp (id INT)"));
+        assert!(requires_pinned_session("CREATE TEMP TABLE tmp (id INT)"));
+        assert!(!requires_pinned_session("SELECT * FROM users"));
+        assert!(!requires_pinned_session("CREATE TABLE users (id INT)"));
+        assert!(!requires_pinned_session("INSERT INTO users VALUES (1)"));
+
+        assert_eq!(transaction_boundary_transition("BEGIN"), Some(true));
+        assert_eq!(
+            transaction_boundary_transition("START TRANSACTION"),
+            Some(true)
+        );
+        assert_eq!(transaction_boundary_transition("COMMIT"), Some(false));
+        assert_eq!(transaction_boundary_transition("ROLLBACK"), Some(false));
+        assert_eq!(
+            transaction_boundary_transition("ROLLBACK TO SAVEPOINT sp1"),
+            None
+        );
+        assert_eq!(transaction_boundary_transition("SELECT 1"), None);
     }
 }

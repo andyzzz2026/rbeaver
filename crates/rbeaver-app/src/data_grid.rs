@@ -4,7 +4,6 @@
 
 use std::rc::Rc;
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
 
 use chrono::{DateTime, Local};
 use gpui_kit::assets::IconName as LucideIcon;
@@ -35,9 +34,9 @@ use crate::completion_provider::{
     SqlCompletionBinding, SqlCompletionProvider, trigger_smart_autocomplete,
 };
 use crate::export_dialog::ExportDialogView;
+use crate::pipeline::{RetryPolicy, run_db_op};
 use crate::sql_preview_dialog::SqlPreviewDialogView;
 use crate::state::AppState;
-use crate::tokio_bridge::TokioBridge;
 use crate::value_inspector::{InspectedCell, ValueInspectorEvent, ValueInspectorView};
 
 pub const DATA_GRID_KEY_CONTEXT: &str = "DataGrid";
@@ -198,6 +197,14 @@ pub struct DataGridView {
     last_error: Option<SharedString>,
 
     _subscriptions: Vec<Subscription>,
+}
+
+impl Drop for DataGridView {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.active_cancel.take() {
+            cancel.cancel();
+        }
+    }
 }
 
 impl Focusable for DataGridView {
@@ -882,26 +889,20 @@ impl DataGridView {
             return;
         };
 
-        let (session, read_only, target_db) = {
+        let (engine, read_only, target_db) = {
             let state = self.app_state.read(cx);
-            let read_only = state
-                .find_connection(conn_id)
-                .map(|c| c.read_only)
-                .unwrap_or(false);
-            let Some(active) = state.sessions.get(&conn_id) else {
-                self.last_error =
-                    Some("Connection is disconnected. Reconnect to refresh or sort/filter.".into());
+            let Some(conn_cfg) = state.find_connection(conn_id) else {
+                self.last_error = Some("Connection profile not found.".into());
                 cx.notify();
                 return;
             };
             let db = self
                 .database
                 .clone()
-                .or_else(|| active.active_database.clone());
-            (active.session.clone(), read_only, db)
+                .or_else(|| state.sessions.get(&conn_id).and_then(|a| a.active_database.clone()))
+                .or_else(|| conn_cfg.default_database.clone());
+            (conn_cfg.engine, conn_cfg.read_only, db)
         };
-
-        let engine = session.engine();
         let effective_limit = if self.fetch_all_active {
             FETCH_ALL_SAFETY_CAP
         } else {
@@ -941,29 +942,43 @@ impl DataGridView {
         self.last_error = None;
         self.last_executed_sql = rewritten.clone();
 
-        self.app_state.update(cx, |s, cx| {
+        let app_state = self.app_state.clone();
+        app_state.update(cx, |s, cx| {
             s.set_status("Refreshing result grid...", cx);
         });
         cx.notify();
 
-        let rx = TokioBridge::spawn(async move {
-            if let Some(ref db_name) = target_db
-                && let Ok(current_db) = session.active_database().await
-                && current_db.as_deref() != Some(db_name.as_str())
-            {
-                let _ = session.set_active_database(db_name).await;
-            }
-
-            let started = Instant::now();
-            let req = QueryRequest::new(rewritten).with_limit(effective_limit);
-            let res = session.execute_query(req, cancel).await;
-            (res, started.elapsed().as_millis() as u64)
-        });
+        let db_for_op = target_db.clone();
+        let (_cancel, rx) = run_db_op(
+            &app_state,
+            conn_id,
+            "Querying data...",
+            target_db,
+            RetryPolicy::ReconnectAndRetryOnce,
+            Some(cancel),
+            move |session, cancel| {
+                let sql = rewritten.clone();
+                let db = db_for_op.clone();
+                async move {
+                    let req = QueryRequest::new(sql)
+                        .with_limit(effective_limit)
+                        .with_optional_database(db);
+                    session.execute_query(req, cancel).await
+                }
+            },
+            cx,
+        );
 
         cx.spawn(async move |this, cx| {
-            let Ok((res, elapsed_ms)) = rx.await else {
-                return;
-            };
+            let (res, elapsed) = rx.await.unwrap_or_else(|_| {
+                (
+                    Err(rbeaver_core::CoreError::ConnectionFailed(
+                        "Background grid query was aborted".to_string(),
+                    )),
+                    std::time::Duration::ZERO,
+                )
+            });
+            let elapsed_ms = elapsed.as_millis() as u64;
             let _ = this.update(cx, |grid, cx| {
                 grid.is_loading = false;
                 grid.active_cancel = None;
@@ -1002,7 +1017,6 @@ impl DataGridView {
 
                         grid.app_state.update(cx, |s, cx| {
                             s.last_latency_ms = Some(elapsed_ms);
-                            s.refresh_memory(cx);
                             s.set_status(
                                 format!(
                                     "Grid loaded {rows}{} row(s) in {elapsed_ms} ms",

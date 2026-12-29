@@ -81,6 +81,7 @@ impl SqlCompletionProvider {
             .read(cx)
             .sessions
             .get(&conn_id)
+            .filter(|s| !s.session.is_closed())
             .map(|s| s.session.clone())
     }
 
@@ -92,7 +93,11 @@ impl SqlCompletionProvider {
         offset: usize,
         cx: &App,
     ) -> Task<CompletionResult> {
-        let binding = self.binding.read().unwrap().clone();
+        let binding = self
+            .binding
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         let cache = self.catalog_cache.clone();
         let session = self.resolve_session(binding.connection_id, cx);
 
@@ -156,9 +161,15 @@ impl HoverProvider for SqlCompletionProvider {
         _window: &mut Window,
         _cx: &mut App,
     ) -> Task<Result<Option<Hover>>> {
-        let binding = self.binding.read().unwrap().clone();
+        let binding = self
+            .binding
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         let sql = text.to_string();
-        let guard = self.catalog_cache.read().unwrap();
+        let Ok(guard) = self.catalog_cache.read() else {
+            return Task::ready(Ok(None));
+        };
         let cat = binding.connection_id.and_then(|id| guard.get(id));
 
         let hover = hover_sql(
@@ -233,8 +244,10 @@ fn run_completion_with_cache(
     binding: &SqlCompletionBinding,
     cache: &Arc<RwLock<MetadataCatalogCache>>,
 ) -> CompletionResult {
-    let guard = cache.read().unwrap();
-    let cat = binding.connection_id.and_then(|id| guard.get(id));
+    let guard = cache.read().ok();
+    let cat = guard
+        .as_ref()
+        .and_then(|g| binding.connection_id.and_then(|id| g.get(id)));
     let mut req = CompletionRequest::new(sql, offset, binding.engine);
     req.active_database = binding.active_database.as_deref();
     req.catalog = cat;
@@ -253,21 +266,23 @@ async fn fetch_lazy_hints(
     for hint in hints {
         match hint {
             LazyFetchHint::Databases => {
-                if let Ok(dbs) = session.list_databases().await {
-                    let mut guard = cache.write().unwrap();
+                if let Ok(dbs) = session.list_databases().await
+                    && let Ok(mut guard) = cache.write()
+                {
                     guard.get_or_create(conn_id).set_databases(dbs);
                 }
             }
             LazyFetchHint::TablesAndViews { database } => {
                 let (tables_res, views_res) =
                     tokio::join!(session.list_tables(database), session.list_views(database));
-                let mut guard = cache.write().unwrap();
-                let cat = guard.get_or_create(conn_id);
-                if let Ok(tables) = tables_res {
-                    cat.set_tables(database, tables);
-                }
-                if let Ok(views) = views_res {
-                    cat.set_views(database, views);
+                if let Ok(mut guard) = cache.write() {
+                    let cat = guard.get_or_create(conn_id);
+                    if let Ok(tables) = tables_res {
+                        cat.set_tables(database, tables);
+                    }
+                    if let Ok(views) = views_res {
+                        cat.set_views(database, views);
+                    }
                 }
             }
             LazyFetchHint::ColumnsAndForeignKeys { database, table } => {
@@ -275,18 +290,20 @@ async fn fetch_lazy_hints(
                     session.list_columns(database, table),
                     session.list_foreign_keys(database, table)
                 );
-                let mut guard = cache.write().unwrap();
-                let cat = guard.get_or_create(conn_id);
-                if let Ok(cols) = cols_res {
-                    cat.set_columns(database, table, cols);
-                }
-                if let Ok(fks) = fks_res {
-                    cat.set_foreign_keys(database, table, fks);
+                if let Ok(mut guard) = cache.write() {
+                    let cat = guard.get_or_create(conn_id);
+                    if let Ok(cols) = cols_res {
+                        cat.set_columns(database, table, cols);
+                    }
+                    if let Ok(fks) = fks_res {
+                        cat.set_foreign_keys(database, table, fks);
+                    }
                 }
             }
             LazyFetchHint::Routines { database } => {
-                if let Ok(routines) = session.list_routines(database).await {
-                    let mut guard = cache.write().unwrap();
+                if let Ok(routines) = session.list_routines(database).await
+                    && let Ok(mut guard) = cache.write()
+                {
                     guard.get_or_create(conn_id).set_routines(database, routines);
                 }
             }

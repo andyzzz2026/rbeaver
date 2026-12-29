@@ -1,7 +1,6 @@
 //! Main DBeaver-inspired RBeaver Desktop Shell using `gpui-component` `DockArea`.
 
 use std::rc::Rc;
-use std::time::Duration;
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::{Disableable as _, StyledExt as _};
@@ -21,6 +20,7 @@ use uuid::Uuid;
 use crate::connection_dialog::ConnectionDialogView;
 use crate::navigator::NavigatorPanel;
 use crate::object_viewer::DatabaseObjectViewerPanel;
+use crate::pipeline::format_process_elapsed;
 use crate::sql_editor::SqlEditorPanel;
 use crate::state::{
     AppState, AppStateEvent, ConnectionDialogMode, PendingTxnAction, engine_short_badge,
@@ -128,8 +128,9 @@ impl RBeaverShell {
             },
         ));
 
-        // Load saved connections from SQLite off-thread.
+        // Start the unified DB operation pipeline event pump and load saved connections.
         app_state.update(cx, |state, cx| {
+            state.start_pipeline_pump(cx);
             state.load_connections(cx);
         });
 
@@ -168,23 +169,6 @@ impl RBeaverShell {
                     });
                 }
             });
-        })
-        .detach();
-
-        // Periodically refresh the RAM indicator every 5 seconds without blocking UI.
-        let mem_state = app_state.downgrade();
-        cx.spawn(async move |_, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(5))
-                    .await;
-                let updated = mem_state.update(cx, |state, cx| {
-                    state.refresh_memory(cx);
-                });
-                if updated.is_err() {
-                    break;
-                }
-            }
         })
         .detach();
 
@@ -724,6 +708,7 @@ impl RBeaverShell {
         let theme = cx.theme();
         let border = theme.border;
         let muted = theme.muted_foreground;
+        let accent = theme.primary;
         let state = self.app_state.read(cx);
 
         let profile_text: SharedString = match state.active_connection() {
@@ -743,14 +728,53 @@ impl RBeaverShell {
             None => "No active profile".into(),
         };
 
-        let latency_text: SharedString = match state.last_latency_ms {
-            Some(ms) => format!("{ms} ms").into(),
-            None => "—".into(),
-        };
+        let process_slot = if let Some(op) = state.operations.current() {
+            let elapsed_text: SharedString =
+                format_process_elapsed(op.started_at.elapsed()).into();
+            let extra = state.operations.extra_count();
+            let status_label: SharedString = if extra > 0 {
+                format!("{} (+{extra})", op.label).into()
+            } else {
+                op.label.clone()
+            };
+            let cancelling = op.cancelling;
+            let app_state_cancel = self.app_state.clone();
+            let cancel_label: SharedString = if cancelling {
+                "Cancelling...".into()
+            } else {
+                "Cancel".into()
+            };
 
-        let ram_text: SharedString = match state.memory_mb {
-            Some(mb) => format!("RAM: {mb:.1} MB").into(),
-            None => "RAM: —".into(),
+            h_flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(Icon::new(LucideIcon::Activity).xsmall().text_color(accent))
+                .child(Label::new(status_label).text_xs().text_color(theme.foreground))
+                .child(Label::new(elapsed_text).text_xs().font_medium())
+                .child(
+                    Button::new("sb-op-cancel")
+                        .xsmall()
+                        .danger()
+                        .disabled(cancelling)
+                        .icon(Icon::new(LucideIcon::Square).xsmall())
+                        .label(cancel_label)
+                        .tooltip("Cancel current database operation")
+                        .on_click(move |_, _, cx| {
+                            app_state_cancel.update(cx, |s, cx| {
+                                s.cancel_current_operation(cx);
+                            });
+                        }),
+                )
+        } else {
+            let elapsed_text: SharedString = match state.operations.last_elapsed {
+                Some(d) => format_process_elapsed(d).into(),
+                None => "—".into(),
+            };
+            h_flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(Icon::new(LucideIcon::Activity).xsmall().text_color(muted))
+                .child(Label::new(elapsed_text).text_xs())
         };
 
         h_flex()
@@ -778,32 +802,19 @@ impl RBeaverShell {
                             .truncate(),
                     ),
             )
-            // Right: Latency, Timezone, RAM, Version
+            // Right: Process Status + Elapsed + Cancel (replaces old latency slot), Timezone, Version
             .child(
                 h_flex()
                     .items_center()
                     .gap(px(12.0))
                     .flex_shrink_0()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(Icon::new(LucideIcon::Activity).xsmall().text_color(muted))
-                            .child(Label::new(latency_text).text_xs()),
-                    )
+                    .child(process_slot)
                     .child(
                         h_flex()
                             .items_center()
                             .gap(px(4.0))
                             .child(Icon::new(LucideIcon::Clock).xsmall().text_color(muted))
                             .child(Label::new(self.timezone_label.clone()).text_xs()),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(Icon::new(LucideIcon::Cpu).xsmall().text_color(muted))
-                            .child(Label::new(ram_text).text_xs()),
                     )
                     .child(
                         Label::new(format!(

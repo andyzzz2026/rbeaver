@@ -70,10 +70,11 @@ pub use schema_diff::{
     generate_ddl_for_engine, generate_dml_for_engine,
 };
 pub use sql::{
-    GridSortSpec, SortClause, SortDirection, SqlErrorLocation, SqlStatementSpan, check_read_only,
-    extract_error_location, format_sql, infer_result_tab_title, infer_source_table_name,
-    is_mutating_statement, rewrite_query_for_grid, rewrite_query_with_filter_and_sort,
-    split_statements, statement_at_cursor,
+    BoundedQuerySql, GridSortSpec, SortClause, SortDirection, SqlErrorLocation, SqlStatementSpan,
+    apply_fetch_limit_if_unbounded, check_read_only, extract_error_location, format_sql,
+    infer_result_tab_title, infer_source_table_name, is_mutating_statement,
+    requires_pinned_session, rewrite_query_for_grid, rewrite_query_with_filter_and_sort,
+    split_statements, statement_at_cursor, transaction_boundary_transition,
 };
 pub use ssh::SshTunnel;
 pub use table_designer::{

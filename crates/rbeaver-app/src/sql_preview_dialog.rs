@@ -5,7 +5,6 @@
 //! transaction off-thread via `TokioBridge`).
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::{Disableable as _, StyledExt as _};
@@ -21,11 +20,10 @@ use gpui_kit::*;
 use rbeaver_core::{
     EditSummary, EngineKind, QueryRequest, SchemaDiffSummary, check_read_only,
 };
-use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::pipeline::{RetryPolicy, run_db_op};
 use crate::state::AppState;
-use crate::tokio_bridge::TokioBridge;
 
 #[derive(Debug, Clone)]
 enum PersistStatus {
@@ -171,24 +169,19 @@ impl SqlPreviewDialogView {
             return;
         }
 
-        let (session, read_only, auto_commit, target_db) = {
+        let (read_only, auto_commit, target_db) = {
             let state = self.app_state.read(cx);
-            let read_only = state
-                .find_connection(self.connection_id)
-                .map(|c| c.read_only)
-                .unwrap_or(false);
-            let Some(active) = state.sessions.get(&self.connection_id) else {
-                self.status = PersistStatus::Error(
-                    "Connection is disconnected. Reconnect before persisting changes.".to_string(),
-                );
+            let Some(conn_cfg) = state.find_connection(self.connection_id) else {
+                self.status = PersistStatus::Error("Connection profile not found.".to_string());
                 cx.notify();
                 return;
             };
-            let db = self
-                .database
-                .clone()
-                .or_else(|| active.active_database.clone());
-            (active.session.clone(), read_only, active.auto_commit(), db)
+            let (auto_commit, active_db) = match state.sessions.get(&self.connection_id) {
+                Some(active) => (active.auto_commit(), active.active_database.clone()),
+                None => (true, conn_cfg.default_database.clone()),
+            };
+            let db = self.database.clone().or(active_db);
+            (conn_cfg.read_only, auto_commit, db)
         };
 
         // Re-verify read-only safety right before execution
@@ -204,58 +197,75 @@ impl SqlPreviewDialogView {
         let stmt_count = statements.len();
         let in_existing_tx = !auto_commit;
         let is_ddl = matches!(self.mode, PreviewMode::Ddl(_));
+        let op_label = if is_ddl {
+            "Applying DDL..."
+        } else {
+            "Saving changes..."
+        };
         self.status = PersistStatus::Running;
         cx.notify();
 
-        let rx = TokioBridge::spawn(async move {
-            if let Some(ref db_name) = target_db
-                && let Ok(current_db) = session.active_database().await
-                && current_db.as_deref() != Some(db_name.as_str())
-            {
-                let _ = session.set_active_database(db_name).await;
-            }
-
-            let started = Instant::now();
-            // MySQL/MariaDB DDL causes implicit commits; execute sequentially for clear errors.
-            // PostgreSQL supports transactional DDL, so run inside execute_transaction.
-            let res = if is_ddl && matches!(session.engine(), EngineKind::MySql | EngineKind::MariaDb) {
-                let mut executed = 0u64;
-                let mut err_out = None;
-                for stmt in &statements {
-                    let trimmed = stmt.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    match session
-                        .execute_query(QueryRequest::new(trimmed).with_limit(1), CancellationToken::new())
-                        .await
+        let app_state = self.app_state.clone();
+        let conn_id = self.connection_id;
+        let db_for_op = target_db.clone();
+        let (_cancel, rx) = run_db_op(
+            &app_state,
+            conn_id,
+            op_label,
+            target_db,
+            RetryPolicy::NoRetryInManualTxn,
+            None,
+            move |session, cancel| {
+                let statements = statements.clone();
+                let db_opt = db_for_op.clone();
+                async move {
+                    if let Some(ref db_name) = db_opt
+                        && let Ok(current_db) = session.active_database().await
+                        && current_db.as_deref() != Some(db_name.as_str())
                     {
-                        Ok(_) => executed += 1,
-                        Err(e) => {
-                            err_out = Some(e);
-                            break;
+                        let _ = session.set_active_database(db_name).await;
+                    }
+
+                    // MySQL/MariaDB DDL causes implicit commits; execute sequentially for clear errors.
+                    // PostgreSQL supports transactional DDL, so run inside execute_transaction.
+                    if is_ddl
+                        && matches!(session.engine(), EngineKind::MySql | EngineKind::MariaDb)
+                    {
+                        let mut executed = 0u64;
+                        for stmt in &statements {
+                            let trimmed = stmt.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            session
+                                .execute_query(
+                                    QueryRequest::new(trimmed)
+                                        .with_limit(1)
+                                        .with_optional_database(db_opt.clone()),
+                                    cancel.clone(),
+                                )
+                                .await?;
+                            executed += 1;
                         }
+                        Ok(executed)
+                    } else {
+                        session
+                            .execute_transaction(&statements, in_existing_tx, cancel)
+                            .await
                     }
                 }
-                match err_out {
-                    Some(e) => Err(e),
-                    None => Ok(executed),
-                }
-            } else {
-                session
-                    .execute_transaction(&statements, in_existing_tx, CancellationToken::new())
-                    .await
-            };
-            (res, started.elapsed().as_millis() as u64)
-        });
+            },
+            cx,
+        );
 
         let conn_id_for_txn = self.connection_id;
         let app_state_for_txn = self.app_state.clone();
         let on_persisted = self.on_persisted.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let Ok((res, elapsed_ms)) = rx.await else {
+            let Ok((res, elapsed)) = rx.await else {
                 return;
             };
+            let elapsed_ms = elapsed.as_millis() as u64;
             let _ = this.update_in(cx, |view, window, cx| match res {
                 Ok(affected) => {
                     if in_existing_tx {

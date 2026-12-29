@@ -903,3 +903,20 @@ fn table_schema_buffer_stages_and_generates_mysql_and_postgres_ddl() {
     buf.clear();
     assert!(!buf.is_dirty());
 }
+
+#[test]
+fn core_error_is_connection_lost_classification() {
+    assert!(CoreError::ConnectionClosed("EOF".into()).is_connection_lost());
+    assert!(CoreError::ConnectionFailed("refused".into()).is_connection_lost());
+    assert!(CoreError::TunnelError("ssh dropped".into()).is_connection_lost());
+    assert!(!CoreError::Cancelled.is_connection_lost());
+    assert!(!CoreError::ReadOnlyViolation("read only".into()).is_connection_lost());
+    assert!(
+        !CoreError::QueryFailed {
+            message: "syntax error".into(),
+            code: Some("1064".into()),
+            sql_state: Some("42000".into()),
+        }
+        .is_connection_lost()
+    );
+}

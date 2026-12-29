@@ -1,25 +1,18 @@
-# RBeaver Development Roadmap
+# RBeaver Roadmap
 
-> **Protocol:** Each phase is sized for **1 focused AI chat session**. Always read `AGENTS.md` and `docs/ARCHITECTURE.md` before starting a phase.
+## Completed Core (v0.1 Foundation — 2026-12-28)
 
-## Progress Tracker
+All 11 core development phases (`00`–`10`) are complete (detailed phase specs were removed after completion and remain available in git history):
 
-| Phase | Name | Status | Prerequisites | Spec & Summary | Completed |
-| :---: | :--- | :---: | :---: | :--- | :---: |
-| **00** | Bootstrap, Handover Docs & GPUI Hello Shell | `DONE` | None | [phase-00-bootstrap.md](phases/phase-00-bootstrap.md) | 2026-12-28 |
-| **01** | Core Domain, Columnar Buffer & Local Storage | `DONE` | Phase 00 | [phase-01-core-storage.md](phases/phase-01-core-storage.md) | 2026-12-28 |
-| **02** | SSH Tunnel + MySQL/MariaDB & PostgreSQL Drivers | `DONE` | Phase 01 | [phase-02-ssh-drivers.md](phases/phase-02-ssh-drivers.md) | 2026-12-28 |
-| **03** | App Shell, Connection Modal & Lazy Navigator | `DONE` | Phase 02 | [phase-03-shell-navigator.md](phases/phase-03-shell-navigator.md) | 2026-12-28 |
-| **04** | Multi-Tab SQL Editor & Query Execution | `DONE` | Phase 03 | [phase-04-sql-editor.md](phases/phase-04-sql-editor.md) | 2026-12-28 |
-| **05** | Virtualized Data Grid, Header Sort, Filter & Export | `DONE` | Phase 04 | [phase-05-data-grid.md](phases/phase-05-data-grid.md) | 2026-12-28 |
-| **06** | Value Inspector Panel & Inline Grid Editing (+ SQL Preview) | `DONE` | Phase 05 | [phase-06-value-inline-edit.md](phases/phase-06-value-inline-edit.md) | 2026-12-28 |
-| **07** | Database Object Viewer & Table Detail Designer | `DONE` | Phase 06 | [phase-07-table-designer.md](phases/phase-07-table-designer.md) | 2026-12-28 |
-| **08** | SQL Auto-Suggestion & IntelliSense Engine (DBeaver + DataGrip Style) | `DONE` | Phase 07 | [phase-08-sql-autocomplete.md](phases/phase-08-sql-autocomplete.md) | 2026-12-28 |
-| **09** | Transactions, Production Safety Guards & Explain Plan | `DONE` | Phase 08 | [phase-09-transactions-safety.md](phases/phase-09-transactions-safety.md) | 2026-12-28 |
-| **10** | Memory Optimization, Packaging & External Driver Foundation | `DONE` | Phase 09 | [phase-10-perf-packaging-ext.md](phases/phase-10-perf-packaging-ext.md) | 2026-12-28 |
+- **Core & Storage:** `rbeaver-core` domain contracts, columnar `ColumnBuffer`/`ResultBatch`, schema diff helpers, SQLite persistence (`rbeaver-storage`), and OS Keyring secret storage.
+- **Connectivity & Drivers:** Built-in pure-Rust SSH tunneling (`russh`), MySQL/MariaDB (`mysql_async`), and PostgreSQL (`tokio-postgres` + `rustls`).
+- **Desktop Shell & Navigator:** GPUI (`gpui-kit 1.2` / `gpui 0.3`) dockable IDE layout, connection modal, and lazy-loading database navigator tree.
+- **SQL Editor & IntelliSense:** Multi-tab SQL editor with background execution/cancellation, clause-aware SQL auto-suggestion, scope/forward-alias resolution, and LRU catalog cache shared with the filter bar.
+- **Data Grid & Editing:** Virtualized result grid, server-side sorting, SQL filter bar, export, Value Inspector side panel, and inline editing with SQL Preview.
+- **Schema Designer & Safety:** Database object viewer, visual Table Detail Designer with DDL SQL Preview, transactions (`auto_commit`/`commit`/`rollback`), production safety guards (`read_only`, env tags), and Explain Plan.
+- **Performance, Packaging & Extensibility:** `Arc`-backed grid state, memory benchmark harness (`memory_bench`), Windows release packaging (`target\release\rbeaver.exe`), and the external driver plugin foundation (`rbeaver-core::external_driver`).
 
-## Quick Copy-Paste Prompt for Starting a New Session
+## Remaining / Upcoming
 
-```text
-Đọc AGENTS.md, docs/ROADMAP.md, docs/ARCHITECTURE.md, Completion Summary của phase trước và triển khai Phase 0X theo đúng spec trong docs/phases/.
-```
+- **External Driver Workers:** Implement concrete out-of-process drivers for **MSSQL**, **Oracle**, **ClickHouse**, and **DuckDB** following [EXTERNAL_DRIVERS.md](EXTERNAL_DRIVERS.md) and [drivers.example.json](drivers.example.json) (plus optional ADBC / Arrow Flight SQL transports and auto-download UI with SHA-256 verification).
+- **Live DB QA:** Run manual end-to-end QA against live MySQL/MariaDB and PostgreSQL instances (including the ignored integration tests).

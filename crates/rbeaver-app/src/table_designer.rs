@@ -26,15 +26,15 @@ use gpui_kit::*;
 use rbeaver_core::{
     CheckConstraintInfo, ColumnDefinition, DEFAULT_FETCH_LIMIT, EngineKind, ForeignKeyInfo,
     IndexInfo, QueryRequest, RowDiffState, TableSchemaBuffer, TriggerInfo,
-    combine_data_type_and_length, split_data_type_and_length,
+    combine_data_type_and_length, rewrite_query_for_grid, split_data_type_and_length,
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::data_grid::DataGridView;
+use crate::pipeline::{RetryPolicy, run_db_op};
 use crate::sql_preview_dialog::SqlPreviewDialogView;
 use crate::state::AppState;
-use crate::tokio_bridge::TokioBridge;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TableTopTab {
@@ -113,11 +113,22 @@ pub struct TableDesignerPanel {
     // Loading & error state for Properties
     loading_meta: bool,
     meta_error: Option<String>,
+    meta_fetch_gen: u64,
 
     // Embedded Data Grid (`Data` tab)
     data_grid: Option<Entity<DataGridView>>,
     loading_data: bool,
     data_error: Option<String>,
+    data_cancel: Option<CancellationToken>,
+    data_fetch_gen: u64,
+}
+
+impl Drop for TableDesignerPanel {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.data_cancel.take() {
+            cancel.cancel();
+        }
+    }
 }
 
 impl EventEmitter<PanelEvent> for TableDesignerPanel {}
@@ -209,9 +220,12 @@ impl TableDesignerPanel {
             selected_trigger_row: None,
             loading_meta: false,
             meta_error: None,
+            meta_fetch_gen: 0,
             data_grid: None,
             loading_data: false,
             data_error: None,
+            data_cancel: None,
+            data_fetch_gen: 0,
         };
         panel.load_metadata(window, cx);
         panel
@@ -225,50 +239,62 @@ impl TableDesignerPanel {
     }
 
     fn load_metadata(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self
-            .app_state
-            .read(cx)
-            .sessions
-            .get(&self.connection_id)
-            .map(|s| s.session.clone())
-        else {
-            self.meta_error = Some("Connection is disconnected.".to_string());
-            cx.notify();
-            return;
-        };
-
+        self.meta_fetch_gen = self.meta_fetch_gen.wrapping_add(1);
+        let gen_id = self.meta_fetch_gen;
         self.loading_meta = true;
         self.meta_error = None;
         cx.notify();
 
         let db = self.database.clone();
         let tbl = self.table.clone();
+        let app_state = self.app_state.clone();
+        let conn_id = self.connection_id;
 
-        let rx = TokioBridge::spawn(async move {
-            let cols = session.list_columns(&db, &tbl).await?;
-            let idxs = session.list_indexes(&db, &tbl).await.unwrap_or_default();
-            let fks = session
-                .list_foreign_keys(&db, &tbl)
-                .await
-                .unwrap_or_default();
-            let checks = session
-                .list_check_constraints(&db, &tbl)
-                .await
-                .unwrap_or_default();
-            let trigs = session
-                .list_triggers(&db, Some(&tbl))
-                .await
-                .unwrap_or_default();
-            let ddl = session
-                .table_ddl(&db, &tbl)
-                .await
-                .unwrap_or_else(|e| format!("-- Failed to fetch DDL: {e}"));
-            Ok::<_, rbeaver_core::CoreError>((cols, idxs, fks, checks, trigs, ddl))
-        });
+        // Execute all 6 table metadata queries concurrently through the unified pipeline.
+        let (_cancel, rx) = run_db_op(
+            &app_state,
+            conn_id,
+            "Loading table metadata...",
+            Some(db.clone()),
+            RetryPolicy::ReconnectAndRetryOnce,
+            None,
+            move |session, _cancel| {
+                let db = db.clone();
+                let tbl = tbl.clone();
+                async move {
+                    let (cols_res, idxs_res, fks_res, checks_res, trigs_res, ddl_res) = tokio::join!(
+                        session.list_columns(&db, &tbl),
+                        session.list_indexes(&db, &tbl),
+                        session.list_foreign_keys(&db, &tbl),
+                        session.list_check_constraints(&db, &tbl),
+                        session.list_triggers(&db, Some(&tbl)),
+                        session.table_ddl(&db, &tbl),
+                    );
+                    let cols = cols_res?;
+                    let idxs = idxs_res.unwrap_or_default();
+                    let fks = fks_res.unwrap_or_default();
+                    let checks = checks_res.unwrap_or_default();
+                    let trigs = trigs_res.unwrap_or_default();
+                    let ddl = ddl_res.unwrap_or_else(|e| format!("-- Failed to fetch DDL: {e}"));
+                    Ok((cols, idxs, fks, checks, trigs, ddl))
+                }
+            },
+            cx,
+        );
 
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(res) = rx.await else { return };
+            let (res, _elapsed) = rx.await.unwrap_or_else(|_| {
+                (
+                    Err(rbeaver_core::CoreError::ConnectionFailed(
+                        "Background metadata load was aborted".to_string(),
+                    )),
+                    std::time::Duration::ZERO,
+                )
+            });
             let _ = this.update_in(cx, |panel, window, cx| {
+                if panel.meta_fetch_gen != gen_id {
+                    return;
+                }
                 panel.loading_meta = false;
                 match res {
                     Ok((cols, idxs, fks, checks, trigs, ddl)) => {
@@ -292,22 +318,27 @@ impl TableDesignerPanel {
         .detach();
     }
 
-    fn load_table_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.loading_data {
-            return;
+    fn cancel_table_data(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.data_cancel.take() {
+            cancel.cancel();
         }
-        let Some(session) = self
-            .app_state
-            .read(cx)
-            .sessions
-            .get(&self.connection_id)
-            .map(|s| s.session.clone())
-        else {
-            self.data_error = Some("Connection is disconnected.".to_string());
+        if self.loading_data {
+            self.data_fetch_gen = self.data_fetch_gen.wrapping_add(1);
+            self.loading_data = false;
+            self.data_error = Some("Data fetch cancelled.".to_string());
             cx.notify();
-            return;
-        };
+        }
+    }
 
+    fn load_table_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(prev_cancel) = self.data_cancel.take() {
+            prev_cancel.cancel();
+        }
+
+        self.data_fetch_gen = self.data_fetch_gen.wrapping_add(1);
+        let gen_id = self.data_fetch_gen;
+        let cancel = CancellationToken::new();
+        self.data_cancel = Some(cancel.clone());
         self.loading_data = true;
         self.data_error = None;
         cx.notify();
@@ -316,27 +347,59 @@ impl TableDesignerPanel {
             .engine
             .quote_qualified(Some(&self.database), &self.table);
         let base_sql = format!("SELECT * FROM {qualified}");
-        let query_sql = base_sql.clone();
+        // Apply SQL-level `LIMIT (DEFAULT_FETCH_LIMIT + 1)` on initial table fetch so
+        // the server never streams an entire multi-million-row table over the wire.
+        let query_sql = rewrite_query_for_grid(
+            &base_sql,
+            self.engine,
+            None,
+            None,
+            Some(DEFAULT_FETCH_LIMIT.saturating_add(1)),
+            None,
+        );
         let target_db = self.database.clone();
+        let app_state = self.app_state.clone();
+        let conn_id = self.connection_id;
 
-        let rx = TokioBridge::spawn(async move {
-            if let Ok(cur) = session.active_database().await
-                && cur.as_deref() != Some(target_db.as_str())
-            {
-                let _ = session.set_active_database(&target_db).await;
-            }
-            session
-                .execute_query(
-                    QueryRequest::new(query_sql).with_limit(DEFAULT_FETCH_LIMIT),
-                    CancellationToken::new(),
-                )
-                .await
-        });
+        let (_cancel, rx) = run_db_op(
+            &app_state,
+            conn_id,
+            "Loading table data...",
+            Some(target_db.clone()),
+            RetryPolicy::ReconnectAndRetryOnce,
+            Some(cancel),
+            move |session, cancel| {
+                let sql = query_sql.clone();
+                let db = target_db.clone();
+                async move {
+                    session
+                        .execute_query(
+                            QueryRequest::new(sql)
+                                .with_limit(DEFAULT_FETCH_LIMIT)
+                                .with_database(db),
+                            cancel,
+                        )
+                        .await
+                }
+            },
+            cx,
+        );
 
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(res) = rx.await else { return };
+            let (res, _elapsed) = rx.await.unwrap_or_else(|_| {
+                (
+                    Err(rbeaver_core::CoreError::ConnectionFailed(
+                        "Background table data fetch was aborted".to_string(),
+                    )),
+                    std::time::Duration::ZERO,
+                )
+            });
             let _ = this.update_in(cx, |panel, window, cx| {
+                if panel.data_fetch_gen != gen_id {
+                    return;
+                }
                 panel.loading_data = false;
+                panel.data_cancel = None;
                 match res {
                     Ok(batch) => {
                         let app_state = panel.app_state.clone();
@@ -1510,9 +1573,19 @@ impl Render for TableDesignerPanel {
                         .size_full()
                         .items_center()
                         .justify_center()
-                        .gap(px(8.0))
+                        .gap(px(10.0))
                         .child(Spinner::new().small())
                         .child(Label::new("Fetching table rows...").text_sm().text_color(muted))
+                        .child(
+                            Button::new("tbld-cancel-data")
+                                .xsmall()
+                                .ghost()
+                                .icon(Icon::new(LucideIcon::X).xsmall())
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_table_data(cx);
+                                })),
+                        )
                         .into_any_element()
                 } else if let Some(err) = &self.data_error {
                     h_flex()

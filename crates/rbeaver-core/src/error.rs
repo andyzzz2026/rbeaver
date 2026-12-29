@@ -6,6 +6,9 @@ pub enum CoreError {
     #[error("connection failed: {0}")]
     ConnectionFailed(String),
 
+    #[error("connection closed: {0}")]
+    ConnectionClosed(String),
+
     #[error("authentication failed: {0}")]
     AuthenticationFailed(String),
 
@@ -45,3 +48,16 @@ pub enum CoreError {
 }
 
 pub type CoreResult<T> = Result<T, CoreError>;
+
+impl CoreError {
+    /// Returns `true` when the error indicates the underlying DB connection or SSH tunnel
+    /// was closed/dropped and the pipeline should transparently reconnect.
+    pub fn is_connection_lost(&self) -> bool {
+        matches!(
+            self,
+            CoreError::ConnectionClosed(_)
+                | CoreError::ConnectionFailed(_)
+                | CoreError::TunnelError(_)
+        )
+    }
+}

@@ -8,7 +8,7 @@ This document is the single source of truth for RBeaver's architecture across al
 - **Memory-Optimized:** Target < 100 MB Working Set RAM for typical multi-connection sessions. Immediate RAII cleanup on tab close (no JVM/GC overhead).
 - **Hybrid Driver Model:**
   - **Built-in Pure-Rust Drivers (MVP):** `tokio-postgres` (PostgreSQL) and `mysql_async` (MySQL/MariaDB), plus Pure-Rust SSH Tunneling (`russh`). Zero external runtime dependencies, ~3–5 MB total overhead.
-  - **Pluggable External Drivers (Phase 09+):** Same `DatabaseDriver` / `DatabaseSession` traits can wrap an out-of-process IPC or Apache ADBC adapter for heavy/specialized engines (Oracle, MSSQL, ClickHouse, DuckDB) downloaded on demand.
+  - **Pluggable External Drivers (Foundation Done, Workers Pending):** Same `DatabaseDriver` / `DatabaseSession` traits wrap out-of-process JSON-RPC (`StdioJsonRpcTransport`) or future Apache ADBC / Arrow Flight SQL adapters for heavy/specialized engines (Oracle, MSSQL, ClickHouse, DuckDB). See [EXTERNAL_DRIVERS.md](EXTERNAL_DRIVERS.md).
 - **DBeaver-Familiar Ergonomics:** Dockable IDE layout, lazy connection tree, multi-tab SQL editor, virtualized result grid with server-side column header sorting (`Order by <col> ASC/DESC`), SQL filter bar, Value Inspector side panel, inline grid editing with SQL Preview, and visual Table Detail Designer (Columns/Indexes + DDL SQL Preview).
 
 ## 2. Cargo Workspace Layout
@@ -16,11 +16,13 @@ This document is the single source of truth for RBeaver's architecture across al
 ```text
 d:\projects\rbeaver\
 ├── Cargo.toml                         # Workspace root (shared deps & pinned versions)
-├── AGENTS.md                          # Cross-session AI workflow rules
+├── AGENTS.md                          # AI agent guidelines & engineering invariants
 ├── docs/
-│   ├── ROADMAP.md                     # Master phase progress table
+│   ├── ROADMAP.md                     # Completed summary & remaining items
 │   ├── ARCHITECTURE.md                # This file
-│   └── phases/phase-XX-*.md           # Self-contained phase specs & completion summaries
+│   ├── EXTERNAL_DRIVERS.md            # Out-of-process external driver spec & JSON-RPC contract
+│   ├── drivers.example.json           # Example drivers.json registry manifest
+│   └── RELEASE.md                     # Release build & packaging guide
 └── crates/
     ├── rbeaver-core/                  # Core traits, ConnectionConfig, ColumnBuffer, ResultBatch, SQL/DDL helpers, SSH tunnel
     ├── rbeaver-storage/               # SQLite local persistence (connections, query history, scripts) + OS Keyring secrets
@@ -48,14 +50,14 @@ GPUI runs its UI event loop on the main thread (using its own executor based on 
 
 ## 5. Key Core Contracts (`rbeaver-core`)
 
-- `EngineKind`: `MySql`, `MariaDb`, `PostgreSql` (extensible for Phase 09).
+- `EngineKind`: `MySql`, `MariaDb`, `PostgreSql` (extensible via `external_driver`).
 - `EnvironmentTag`: `Local`, `Dev`, `Staging`, `Production` (drives UI safety accents & warnings).
 - `SshTunnelConfig`: `host`, `port`, `username`, `auth` (`Password` | `PrivateKey { path, has_passphrase }`).
 - `ConnectionConfig`: ID, name, engine, host, port, username, default_database, TLS mode, optional `SshTunnelConfig`, `read_only`, `env_tag`. *(Secrets stored ONLY in OS Keyring via `rbeaver-storage`, never plain text in SQLite!)*
 - `ColumnMeta`: `name` (display/alias), `original_name` (actual column name for server-side `ORDER BY` & `UPDATE`), `source_table`, `source_schema`, `data_type` (`ColumnType`), `raw_type_name`, `is_primary_key`, `nullable`.
 - `DatabaseSession`: Async trait abstracting metadata inspection, streaming query execution, cancellation, active DB switching, transaction lifecycle (`set_auto_commit`, `commit`, `rollback`), and dialect DDL generation.
 
-## 5.1. SQL Auto-Suggestion & IntelliSense Architecture (Phase 08)
+## 5.1. SQL Auto-Suggestion & IntelliSense Architecture
 
 Inspired by **DBeaver** and **JetBrains DataGrip**, SQL completion is split cleanly into 3 layers so core logic is 100% pure-Rust, fast (< 10ms), and unit-testable without a GUI:
 
@@ -81,3 +83,8 @@ Inspired by **DBeaver** and **JetBrains DataGrip**, SQL completion is split clea
 - **Async / Networking:** `tokio`, `tokio-util`, `async-trait`, `futures`.
 - **Drivers & SSH:** `mysql_async`, `tokio-postgres`, `tokio-postgres-rustls`, `rustls`, `russh`.
 - **Storage & Memory:** `rusqlite` (bundled), `keyring`, `compact_str`, `bytes`, `serde`, `serde_json`, `uuid`, `chrono`, `thiserror`, `anyhow`.
+
+## 7. Release Packaging & Verified Baseline (Windows `x86_64-pc-windows-msvc`)
+
+- **Binary:** `cargo build --release -p rbeaver-app` outputs `target\release\rbeaver.exe` (~55.5 MB, thin LTO, stripped symbols, embedded icon/metadata).
+- **Runtime Memory & Startup:** Cold launch ~432 ms; idle Working Set ~75 MB (D3D11/GPUI baseline); 50k-row mixed workload adds ~7.9 MB (~83 MB projected total, ~87% reclaimed on tab drop). Re-measure with `cargo run --release -p rbeaver-core --example memory_bench`.

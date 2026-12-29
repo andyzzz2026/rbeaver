@@ -57,7 +57,12 @@ mimalloc = { version = "0.1", default-features = false }
 winresource = "0.1"
 
 [profile.release]
-opt-level = 3
-lto = "thin"
+opt-level = "s"
+lto = "fat"
 codegen-units = 1
+panic = "abort"
 strip = "symbols"
+trim-paths = "object"
+
+[profile.release.package.rbeaver-core]
+opt-level = 3

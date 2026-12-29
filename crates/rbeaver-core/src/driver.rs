@@ -19,6 +19,11 @@ pub struct QueryRequest {
     pub fetch_limit: usize,
     /// Optional row offset for paginated fetching.
     pub offset: Option<u64>,
+    /// Optional target database/schema context for this specific query.
+    ///
+    /// When provided, pooled drivers bind only the checked-out connection to this
+    /// database without mutating the session-wide active database for other tabs.
+    pub database: Option<String>,
 }
 
 impl QueryRequest {
@@ -27,6 +32,7 @@ impl QueryRequest {
             sql: sql.into(),
             fetch_limit: DEFAULT_FETCH_LIMIT,
             offset: None,
+            database: None,
         }
     }
 
@@ -37,6 +43,19 @@ impl QueryRequest {
 
     pub fn with_offset(mut self, offset: u64) -> Self {
         self.offset = Some(offset);
+        self
+    }
+
+    pub fn with_database(mut self, database: impl Into<String>) -> Self {
+        let db = database.into();
+        if !db.is_empty() {
+            self.database = Some(db);
+        }
+        self
+    }
+
+    pub fn with_optional_database(mut self, database: Option<String>) -> Self {
+        self.database = database.filter(|s| !s.is_empty());
         self
     }
 }
@@ -68,6 +87,11 @@ pub trait DatabaseSession: Send + Sync {
     fn engine(&self) -> EngineKind;
 
     fn server_version(&self) -> &str;
+
+    /// Fast, non-blocking check whether this session or its underlying SSH tunnel is known to be closed.
+    fn is_closed(&self) -> bool {
+        false
+    }
 
     async fn ping(&self) -> CoreResult<()>;
 

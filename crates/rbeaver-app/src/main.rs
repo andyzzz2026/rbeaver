@@ -11,6 +11,7 @@ mod explain_view;
 mod export_dialog;
 mod navigator;
 mod object_viewer;
+mod pipeline;
 mod shell;
 mod sql_editor;
 mod sql_preview_dialog;
