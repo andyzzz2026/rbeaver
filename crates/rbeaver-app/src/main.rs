@@ -18,6 +18,7 @@ mod sql_preview_dialog;
 mod state;
 mod table_designer;
 mod tokio_bridge;
+mod ui;
 mod value_inspector;
 mod workspace_panels;
 
@@ -42,12 +43,13 @@ fn main() {
     tracing::info!("RBeaver Tokio runtime initialized");
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(ui::assets::RBeaverAssets)
         .run(|cx| {
             gpui_kit::init(cx);
             sql_editor::register_keybindings(cx);
             data_grid::register_keybindings(cx);
             Theme::change(ThemeMode::Dark, None, cx);
+            ui::theme::apply_rbeaver_dark_theme(cx);
 
             cx.on_action(|_: &Quit, cx| cx.quit());
 

@@ -350,6 +350,26 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Formats a byte count into a compact sidebar label without spaces:
+/// - `< 1 KB`: `512B`
+/// - `1 KB .. < 100 KB`: `12.2KB`
+/// - `100 KB .. < 1 GB`: `0.4MB`, `2.3MB`, `428.5MB`
+/// - `>= 1 GB`: `1.1GB`
+pub fn format_compact_size(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: f64 = (KB * KB) as f64;
+    const GB: f64 = MB * 1024.0;
+    if bytes >= (1024 * 1024 * 1024) {
+        format!("{:.1}GB", bytes as f64 / GB)
+    } else if bytes >= 100 * KB {
+        format!("{:.1}MB", bytes as f64 / MB)
+    } else if bytes >= KB {
+        format!("{:.1}KB", bytes as f64 / KB as f64)
+    } else {
+        format!("{bytes}B")
+    }
+}
+
 /// Splits a SQL type string like `varchar(255)` or `decimal(10,2)` into
 /// `(base_type, length_or_precision)`.
 pub fn split_data_type_and_length(raw_type: &str) -> (String, String) {
@@ -388,4 +408,27 @@ pub fn combine_data_type_and_length(base_type: &str, length: &str) -> String {
         }
     }
     format!("{base}({len})")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_compact_size;
+
+    #[test]
+    fn format_compact_size_matches_sidebar_thresholds() {
+        assert_eq!(format_compact_size(0), "0B");
+        assert_eq!(format_compact_size(512), "512B");
+        assert_eq!(format_compact_size(1023), "1023B");
+        assert_eq!(format_compact_size((12.2_f64 * 1024.0).round() as u64), "12.2KB");
+        assert_eq!(format_compact_size(99 * 1024), "99.0KB");
+        assert_eq!(format_compact_size(400 * 1024), "0.4MB");
+        assert_eq!(
+            format_compact_size((2.3_f64 * 1024.0 * 1024.0).round() as u64),
+            "2.3MB"
+        );
+        assert_eq!(
+            format_compact_size((1.1_f64 * 1024.0 * 1024.0 * 1024.0).round() as u64),
+            "1.1GB"
+        );
+    }
 }

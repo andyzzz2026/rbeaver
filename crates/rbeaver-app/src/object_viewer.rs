@@ -25,6 +25,9 @@ use uuid::Uuid;
 
 use crate::pipeline::{RetryPolicy, run_db_op};
 use crate::state::AppState;
+use crate::ui::components::{
+    hdr_cell as col_hdr, val_fixed as cell_fixed, val_flex as cell_flex, vertical_nav_item,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DbObjectTab {
@@ -54,14 +57,14 @@ impl DbObjectTab {
 
     fn icon(self) -> LucideIcon {
         match self {
-            Self::Tables => LucideIcon::Table,
+            Self::Tables => LucideIcon::Table2,
             Self::Views => LucideIcon::Eye,
-            Self::Indexes => LucideIcon::Key,
+            Self::Indexes => LucideIcon::KeyRound,
             Self::Procedures => LucideIcon::FileCode,
             Self::Sequences => LucideIcon::Hash,
             Self::Triggers => LucideIcon::Zap,
             Self::Events => LucideIcon::Clock,
-            Self::Source => LucideIcon::Code,
+            Self::Source => LucideIcon::CodeXml,
         }
     }
 
@@ -579,50 +582,41 @@ impl DatabaseObjectViewerPanel {
     fn render_vertical_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let border = theme.border;
-        let muted = theme.muted_foreground;
-        let active_bg = theme.accent;
         let tabs = DbObjectTab::tabs_for_engine(self.engine);
 
         v_flex()
-            .w(px(142.0))
+            .w(px(154.0))
             .flex_shrink_0()
             .h_full()
             .bg(theme.sidebar)
             .border_r_1()
             .border_color(border)
-            .p(px(6.0))
+            .p(px(8.0))
             .gap(px(2.0))
             .children(tabs.into_iter().map(|tab| {
                 let is_active = self.active_tab == tab;
                 let id_str = format!("dbobj-tab-{}-{:?}", self.panel_id, tab);
-                h_flex()
-                    .id(SharedString::from(id_str))
-                    .h(px(28.0))
-                    .px(px(8.0))
-                    .gap(px(7.0))
-                    .items_center()
-                    .rounded(px(5.0))
-                    .cursor_pointer()
-                    .bg(if is_active {
-                        active_bg.opacity(0.22)
-                    } else {
-                        transparent_black()
-                    })
-                    .hover(|s| s.bg(active_bg.opacity(0.14)))
-                    .child(
-                        Icon::new(tab.icon())
-                            .xsmall()
-                            .text_color(if is_active { theme.foreground } else { muted }),
-                    )
-                    .child(
-                        Label::new(tab.label())
-                            .text_xs()
-                            .font_medium()
-                            .text_color(if is_active { theme.foreground } else { muted }),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.switch_tab(tab, window, cx);
-                    }))
+                let count = match tab {
+                    DbObjectTab::Tables => self.tables.as_ref().map(Vec::len),
+                    DbObjectTab::Views => self.views.as_ref().map(Vec::len),
+                    DbObjectTab::Indexes => self.indexes.as_ref().map(Vec::len),
+                    DbObjectTab::Procedures => self.routines.as_ref().map(Vec::len),
+                    DbObjectTab::Sequences => self.sequences.as_ref().map(Vec::len),
+                    DbObjectTab::Triggers => self.triggers.as_ref().map(Vec::len),
+                    DbObjectTab::Events => self.events.as_ref().map(Vec::len),
+                    DbObjectTab::Source => None,
+                };
+                vertical_nav_item(
+                    SharedString::from(id_str),
+                    tab.icon(),
+                    tab.label(),
+                    count,
+                    is_active,
+                    theme,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.switch_tab(tab, window, cx);
+                }))
             }))
     }
 
@@ -1418,41 +1412,6 @@ impl Render for DatabaseObjectViewerPanel {
                     .child(div().flex_1().min_h_0().size_full().child(body)),
             )
     }
-}
-
-fn col_hdr(title: &'static str, width: Option<Pixels>, muted: Hsla) -> AnyElement {
-    let mut d = div().overflow_hidden();
-    if let Some(w) = width {
-        d = d.w(w).flex_shrink_0();
-    } else {
-        d = d.flex_1().min_w_0();
-    }
-    d.child(
-        Label::new(title)
-            .text_xs()
-            .font_semibold()
-            .text_color(muted)
-            .truncate(),
-    )
-    .into_any_element()
-}
-
-fn cell_fixed(text: String, width: Pixels, color: Hsla) -> AnyElement {
-    div()
-        .w(width)
-        .flex_shrink_0()
-        .overflow_hidden()
-        .child(Label::new(text).text_xs().text_color(color).truncate())
-        .into_any_element()
-}
-
-fn cell_flex(text: String, color: Hsla) -> AnyElement {
-    div()
-        .flex_1()
-        .min_w_0()
-        .overflow_hidden()
-        .child(Label::new(text).text_xs().text_color(color).truncate())
-        .into_any_element()
 }
 
 fn empty_hint(msg: &'static str, muted: Hsla) -> AnyElement {

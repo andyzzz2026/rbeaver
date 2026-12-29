@@ -29,7 +29,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-# --- Phase 01 (Core + Storage) ---
+# --- Core + Storage ---
 tokio-util = "0.7"
 async-trait = "0.1"
 thiserror = "2"
@@ -43,7 +43,7 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service"] }
 directories = "6"
 
-# --- Phase 02 (SSH + Drivers) ---
+# --- SSH + Drivers ---
 futures = "0.3"
 mysql_async = { version = "0.37", default-features = false, features = ["default-rustls-ring"] }
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
@@ -52,7 +52,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 webpki-roots = "1"
 russh = { version = "0.67", default-features = false, features = ["flate2", "ring", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
 
-# --- Phase 10 (Memory Allocator + Windows Packaging) ---
+# --- Memory Allocator + Windows Packaging ---
 mimalloc = { version = "0.1", default-features = false }
 winresource = "0.1"
 

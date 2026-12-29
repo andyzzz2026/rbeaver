@@ -38,6 +38,7 @@ use crate::export_dialog::ExportDialogView;
 use crate::pipeline::{RetryPolicy, run_db_op};
 use crate::sql_preview_dialog::SqlPreviewDialogView;
 use crate::state::AppState;
+use crate::ui::theme::UiTokens;
 use crate::value_inspector::{InspectedCell, ValueInspectorEvent, ValueInspectorView};
 
 pub const DATA_GRID_KEY_CONTEXT: &str = "DataGrid";
@@ -1438,9 +1439,9 @@ impl DataGridView {
                                             .child(render_column_type_badge(col.data_type, muted))
                                             .when(col.is_primary_key, |row| {
                                                 row.child(
-                                                    Icon::new(LucideIcon::Key)
+                                                    Icon::new(LucideIcon::KeyRound)
                                                         .xsmall()
-                                                        .text_color(hsla(0.12, 0.85, 0.55, 1.0)),
+                                                        .text_color(UiTokens::pk_gold()),
                                                 )
                                             })
                                             .child(
@@ -2149,9 +2150,9 @@ impl DataGridView {
                                             .child(render_column_type_badge(col.data_type, muted))
                                             .when(col.is_primary_key, |r| {
                                                 r.child(
-                                                    Icon::new(LucideIcon::Key)
+                                                    Icon::new(LucideIcon::KeyRound)
                                                         .xsmall()
-                                                        .text_color(hsla(0.12, 0.85, 0.55, 1.0)),
+                                                        .text_color(UiTokens::pk_gold()),
                                                 )
                                             })
                                             .child(

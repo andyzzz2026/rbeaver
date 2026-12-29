@@ -1,5 +1,6 @@
 //! Main DBeaver-inspired RBeaver Desktop Shell using `gpui-component` `DockArea`.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName as LucideIcon;
@@ -28,6 +29,8 @@ use crate::state::{
 };
 use crate::table_designer::TableDesignerPanel;
 use crate::tokio_bridge::TokioBridge;
+use crate::ui::components::{badge_pill, badge_pill_with_icon};
+use crate::ui::theme::UiTokens;
 use crate::workspace_panels::WelcomePanel;
 use rbeaver_storage::LocalStore;
 
@@ -37,6 +40,8 @@ pub struct RBeaverShell {
     _dock_skin: Rc<DockSkin>,
     sql_tab_counter: usize,
     timezone_label: SharedString,
+    open_table_tabs: HashMap<(Uuid, String, String), WeakEntity<TableDesignerPanel>>,
+    open_db_viewer_tabs: HashMap<(Uuid, String), WeakEntity<DatabaseObjectViewerPanel>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -178,6 +183,8 @@ impl RBeaverShell {
             _dock_skin: dock_skin,
             sql_tab_counter: 0,
             timezone_label: local_timezone_label().into(),
+            open_table_tabs: HashMap::new(),
+            open_db_viewer_tabs: HashMap::new(),
             _subscriptions: subscriptions,
         }
     }
@@ -401,19 +408,52 @@ impl RBeaverShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_table_tabs.retain(|_, w| w.upgrade().is_some());
+        self.open_db_viewer_tabs
+            .retain(|_, w| w.upgrade().is_some());
+
         let app_state = self.app_state.clone();
         let handle = match object_name {
             Some(table) => {
-                let panel = cx.new(|cx| {
-                    TableDesignerPanel::new(app_state, connection_id, database, table, window, cx)
-                });
-                panel_handle(panel)
+                let key = (connection_id, database.clone(), table.clone());
+                if let Some(existing) = self.open_table_tabs.get(&key).and_then(|w| w.upgrade()) {
+                    panel_handle(existing)
+                } else {
+                    let panel = cx.new(|cx| {
+                        TableDesignerPanel::new(
+                            app_state,
+                            connection_id,
+                            database,
+                            table,
+                            window,
+                            cx,
+                        )
+                    });
+                    self.open_table_tabs.insert(key, panel.downgrade());
+                    panel_handle(panel)
+                }
             }
             None => {
-                let panel = cx.new(|cx| {
-                    DatabaseObjectViewerPanel::new(app_state, connection_id, database, window, cx)
-                });
-                panel_handle(panel)
+                let key = (connection_id, database.clone());
+                if let Some(existing) = self
+                    .open_db_viewer_tabs
+                    .get(&key)
+                    .and_then(|w| w.upgrade())
+                {
+                    panel_handle(existing)
+                } else {
+                    let panel = cx.new(|cx| {
+                        DatabaseObjectViewerPanel::new(
+                            app_state,
+                            connection_id,
+                            database,
+                            window,
+                            cx,
+                        )
+                    });
+                    self.open_db_viewer_tabs.insert(key, panel.downgrade());
+                    panel_handle(panel)
+                }
             }
         };
         self.dock_area.update(cx, |area, cx| {
@@ -424,7 +464,6 @@ impl RBeaverShell {
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let border = theme.border;
-        let muted = theme.muted_foreground;
 
         let state = self.app_state.read(cx);
         let active_conn = state.active_connection().cloned();
@@ -455,42 +494,20 @@ impl RBeaverShell {
 
         let env_badge = active_conn.as_ref().map(|c| {
             let color = env_tag_color(c.env_tag);
-            h_flex()
-                .items_center()
-                .gap(px(5.0))
-                .px(px(7.0))
-                .py(px(2.0))
-                .rounded(px(4.0))
-                .border_1()
-                .border_color(color.opacity(0.6))
-                .bg(color.opacity(0.16))
-                .child(div().size(px(6.0)).rounded_full().bg(color))
-                .child(
-                    Label::new(env_tag_badge(c.env_tag))
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(color),
-                )
+            badge_pill(env_tag_badge(c.env_tag), color)
         });
 
-        let ro_badge = active_conn.as_ref().filter(|c| c.read_only).map(|_| {
-            h_flex()
-                .items_center()
-                .gap(px(4.0))
-                .px(px(6.0))
-                .py(px(2.0))
-                .rounded(px(4.0))
-                .border_1()
-                .border_color(border)
-                .child(Icon::new(LucideIcon::Lock).xsmall().text_color(muted))
-                .child(Label::new("RO").text_xs().text_color(muted))
-        });
+        let ro_badge = active_conn
+            .as_ref()
+            .filter(|c| c.read_only)
+            .map(|_| badge_pill_with_icon(LucideIcon::Lock, "RO", UiTokens::muted_dim()));
 
         h_flex()
             .h(px(40.0))
             .px(px(10.0))
             .gap(px(6.0))
             .items_center()
+            .bg(theme.sidebar)
             .border_b_1()
             .border_color(border)
             // Left: Sidebar toggle + New Connection + New SQL
@@ -783,6 +800,7 @@ impl RBeaverShell {
             .gap(px(12.0))
             .items_center()
             .justify_between()
+            .bg(theme.sidebar)
             .border_t_1()
             .border_color(border)
             .text_xs()

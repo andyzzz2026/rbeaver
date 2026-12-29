@@ -79,6 +79,6 @@ pub use sql::{
 pub use ssh::SshTunnel;
 pub use table_designer::{
     EffectiveColumn, EffectiveIndex, RowDiffState, SchemaDiffSummary, TableSchemaBuffer,
-    combine_data_type_and_length, format_bytes, split_data_type_and_length,
+    combine_data_type_and_length, format_bytes, format_compact_size, split_data_type_and_length,
 };
 pub use transaction::{TransactionMode, TransactionState};

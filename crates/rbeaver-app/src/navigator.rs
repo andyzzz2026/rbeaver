@@ -16,8 +16,8 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rbeaver_core::{
-    ColumnDefinition, DatabaseInfo, EngineKind, EventInfo, IndexInfo, RoutineInfo, SequenceInfo,
-    TableInfo, TriggerInfo, ViewInfo,
+    DatabaseInfo, EngineKind, EventInfo, RoutineInfo, SequenceInfo, TableInfo, TriggerInfo,
+    ViewInfo, format_compact_size,
 };
 use uuid::Uuid;
 
@@ -25,6 +25,8 @@ use crate::pipeline::{RetryPolicy, run_db_op};
 use crate::state::{
     AppState, AppStateEvent, ConnectionDialogMode, engine_short_badge, env_tag_color,
 };
+use crate::ui::components::badge_pill;
+use crate::ui::theme::UiTokens;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FolderKind {
@@ -73,35 +75,12 @@ impl FolderKind {
 
     fn icon(self) -> LucideIcon {
         match self {
-            Self::Tables => LucideIcon::Table,
+            Self::Tables => LucideIcon::Table2,
             Self::Views => LucideIcon::Eye,
             Self::Procedures => LucideIcon::FileCode,
             Self::Triggers => LucideIcon::Zap,
             Self::Events => LucideIcon::Clock,
             Self::Sequences => LucideIcon::Hash,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TableSubFolder {
-    Columns,
-    Indexes,
-}
-
-impl TableSubFolder {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Columns => "columns",
-            Self::Indexes => "indexes",
-        }
-    }
-
-    fn parse(s: &str) -> Option<Self> {
-        match s {
-            "columns" => Some(Self::Columns),
-            "indexes" => Some(Self::Indexes),
-            _ => None,
         }
     }
 }
@@ -123,24 +102,6 @@ pub enum NavNodeKey {
         conn_id: Uuid,
         db: String,
         table: String,
-    },
-    TableFolder {
-        conn_id: Uuid,
-        db: String,
-        table: String,
-        kind: TableSubFolder,
-    },
-    Column {
-        conn_id: Uuid,
-        db: String,
-        table: String,
-        col: String,
-    },
-    Index {
-        conn_id: Uuid,
-        db: String,
-        table: String,
-        idx: String,
     },
     View {
         conn_id: Uuid,
@@ -183,28 +144,6 @@ impl NavNodeKey {
             Self::Table { conn_id, db, table } => {
                 format!("table{SEP}{conn_id}{SEP}{db}{SEP}{table}").into()
             }
-            Self::TableFolder {
-                conn_id,
-                db,
-                table,
-                kind,
-            } => format!(
-                "tfolder{SEP}{conn_id}{SEP}{db}{SEP}{table}{SEP}{}",
-                kind.as_str()
-            )
-            .into(),
-            Self::Column {
-                conn_id,
-                db,
-                table,
-                col,
-            } => format!("col{SEP}{conn_id}{SEP}{db}{SEP}{table}{SEP}{col}").into(),
-            Self::Index {
-                conn_id,
-                db,
-                table,
-                idx,
-            } => format!("idx{SEP}{conn_id}{SEP}{db}{SEP}{table}{SEP}{idx}").into(),
             Self::View { conn_id, db, name } => {
                 format!("view{SEP}{conn_id}{SEP}{db}{SEP}{name}").into()
             }
@@ -242,24 +181,6 @@ impl NavNodeKey {
                 db: (*db).to_owned(),
                 table: (*table).to_owned(),
             }),
-            ["tfolder", id, db, table, kind] => Some(Self::TableFolder {
-                conn_id: Uuid::parse_str(id).ok()?,
-                db: (*db).to_owned(),
-                table: (*table).to_owned(),
-                kind: TableSubFolder::parse(kind)?,
-            }),
-            ["col", id, db, table, col] => Some(Self::Column {
-                conn_id: Uuid::parse_str(id).ok()?,
-                db: (*db).to_owned(),
-                table: (*table).to_owned(),
-                col: (*col).to_owned(),
-            }),
-            ["idx", id, db, table, idx] => Some(Self::Index {
-                conn_id: Uuid::parse_str(id).ok()?,
-                db: (*db).to_owned(),
-                table: (*table).to_owned(),
-                idx: (*idx).to_owned(),
-            }),
             ["view", id, db, name] => Some(Self::View {
                 conn_id: Uuid::parse_str(id).ok()?,
                 db: (*db).to_owned(),
@@ -296,9 +217,6 @@ impl NavNodeKey {
             | Self::Database { conn_id: id, .. }
             | Self::Folder { conn_id: id, .. }
             | Self::Table { conn_id: id, .. }
-            | Self::TableFolder { conn_id: id, .. }
-            | Self::Column { conn_id: id, .. }
-            | Self::Index { conn_id: id, .. }
             | Self::View { conn_id: id, .. }
             | Self::Routine { conn_id: id, .. }
             | Self::Trigger { conn_id: id, .. }
@@ -310,12 +228,6 @@ impl NavNodeKey {
 }
 
 #[derive(Default)]
-struct TableCache {
-    columns: Option<Vec<ColumnDefinition>>,
-    indexes: Option<Vec<IndexInfo>>,
-}
-
-#[derive(Default)]
 struct DatabaseCache {
     tables: Option<Vec<TableInfo>>,
     views: Option<Vec<ViewInfo>>,
@@ -323,7 +235,6 @@ struct DatabaseCache {
     triggers: Option<Vec<TriggerInfo>>,
     events: Option<Vec<EventInfo>>,
     sequences: Option<Vec<SequenceInfo>>,
-    table_details: HashMap<String, TableCache>,
 }
 
 #[derive(Default)]
@@ -343,6 +254,8 @@ pub struct NavigatorPanel {
     loading_ids: HashSet<String>,
     error_by_node: HashMap<String, String>,
     cache: HashMap<Uuid, ConnectionTreeCache>,
+    table_sizes: HashMap<String, SharedString>,
+    active_table: Option<(Uuid, String, String)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -444,6 +357,12 @@ impl NavigatorPanel {
                         this.error_by_node.retain(|k, _| {
                             NavNodeKey::decode(k).and_then(|n| n.connection_id()) != Some(*conn_id)
                         });
+                        this.table_sizes.retain(|k, _| {
+                            NavNodeKey::decode(k).and_then(|n| n.connection_id()) != Some(*conn_id)
+                        });
+                        if this.active_table.as_ref().is_some_and(|(id, _, _)| id == conn_id) {
+                            this.active_table = None;
+                        }
                         this.cache.remove(conn_id);
                         this.rebuild_tree(cx);
                     }
@@ -456,33 +375,13 @@ impl NavigatorPanel {
                         this.error_by_node.insert(conn_key, message.clone());
                         this.rebuild_tree(cx);
                     }
-                    AppStateEvent::SchemaMetadataChanged {
+                    AppStateEvent::OpenObjectViewer {
                         connection_id,
                         database,
-                        table,
+                        object_name: Some(table),
                     } => {
-                        let has_cached = this
-                            .cache
-                            .get(connection_id)
-                            .and_then(|c| c.db_caches.get(database))
-                            .and_then(|dc| dc.table_details.get(table))
-                            .is_some();
-                        if has_cached {
-                            this.load_table_folder(
-                                *connection_id,
-                                database.clone(),
-                                table.clone(),
-                                TableSubFolder::Columns,
-                                cx,
-                            );
-                            this.load_table_folder(
-                                *connection_id,
-                                database.clone(),
-                                table.clone(),
-                                TableSubFolder::Indexes,
-                                cx,
-                            );
-                        }
+                        this.active_table = Some((*connection_id, database.clone(), table.clone()));
+                        cx.notify();
                     }
                     _ => {}
                 }
@@ -499,6 +398,8 @@ impl NavigatorPanel {
             loading_ids: HashSet::new(),
             error_by_node: HashMap::new(),
             cache: HashMap::new(),
+            table_sizes: HashMap::new(),
+            active_table: None,
             _subscriptions: subscriptions,
         };
         panel.rebuild_tree(cx);
@@ -530,7 +431,7 @@ impl NavigatorPanel {
                     self.refresh_databases(conn_id, cx);
                 }
             }
-            NavNodeKey::Database { .. } | NavNodeKey::Table { .. } => {
+            NavNodeKey::Database { .. } => {
                 // Subfolders are static structural nodes; lazy load happens on folder expand.
                 self.rebuild_tree(cx);
             }
@@ -549,25 +450,6 @@ impl NavigatorPanel {
                     });
                 if !already_loaded && !self.loading_ids.contains(&node_id) {
                     self.load_folder(conn_id, db, kind, cx);
-                }
-            }
-            NavNodeKey::TableFolder {
-                conn_id,
-                db,
-                table,
-                kind,
-            } => {
-                let already_loaded = self
-                    .cache
-                    .get(&conn_id)
-                    .and_then(|c| c.db_caches.get(&db))
-                    .and_then(|dc| dc.table_details.get(&table))
-                    .is_some_and(|tc| match kind {
-                        TableSubFolder::Columns => tc.columns.is_some(),
-                        TableSubFolder::Indexes => tc.indexes.is_some(),
-                    });
-                if !already_loaded && !self.loading_ids.contains(&node_id) {
-                    self.load_table_folder(conn_id, db, table, kind, cx);
                 }
             }
             _ => {}
@@ -673,6 +555,26 @@ impl NavigatorPanel {
                                     panel.app_state.read(cx).catalog_cache.write()
                                 {
                                     cache.get_or_create(conn_id).set_tables(&db, items.clone());
+                                }
+                                for t in &items {
+                                    let key = NavNodeKey::Table {
+                                        conn_id,
+                                        db: db.clone(),
+                                        table: t.name.clone(),
+                                    }
+                                    .encode()
+                                    .to_string();
+                                    if t.data_length.is_some() || t.index_length.is_some() {
+                                        let total = t
+                                            .data_length
+                                            .unwrap_or(0)
+                                            .saturating_add(t.index_length.unwrap_or(0));
+                                        panel
+                                            .table_sizes
+                                            .insert(key, format_compact_size(total).into());
+                                    } else {
+                                        panel.table_sizes.remove(&key);
+                                    }
                                 }
                                 panel
                                     .cache
@@ -907,138 +809,6 @@ impl NavigatorPanel {
                                     .entry(db)
                                     .or_default()
                                     .sequences = Some(items);
-                            }
-                            Err(err) => {
-                                panel.error_by_node.insert(node_key, err.to_string());
-                            }
-                        }
-                        panel.rebuild_tree(cx);
-                    });
-                })
-                .detach();
-            }
-        }
-    }
-
-    fn load_table_folder(
-        &mut self,
-        conn_id: Uuid,
-        db: String,
-        table: String,
-        kind: TableSubFolder,
-        cx: &mut Context<Self>,
-    ) {
-        let node_key = NavNodeKey::TableFolder {
-            conn_id,
-            db: db.clone(),
-            table: table.clone(),
-            kind,
-        }
-        .encode()
-        .to_string();
-        self.loading_ids.insert(node_key.clone());
-        self.error_by_node.remove(&node_key);
-        self.rebuild_tree(cx);
-
-        let app_state = self.app_state.clone();
-        let db_task = db.clone();
-        let table_task = table.clone();
-        match kind {
-            TableSubFolder::Columns => {
-                let (_cancel, rx) = run_db_op(
-                    &app_state,
-                    conn_id,
-                    "Loading columns...",
-                    Some(db.clone()),
-                    RetryPolicy::ReconnectAndRetryOnce,
-                    None,
-                    move |session, _cancel| {
-                        let d = db_task.clone();
-                        let t = table_task.clone();
-                        async move { session.list_columns(&d, &t).await }
-                    },
-                    cx,
-                );
-                cx.spawn(async move |this, cx| {
-                    let (result, _) = rx.await.unwrap_or_else(|_| {
-                        (
-                            Err(rbeaver_core::CoreError::ConnectionFailed(
-                                "Background column load was aborted".to_string(),
-                            )),
-                            std::time::Duration::ZERO,
-                        )
-                    });
-                    let _ = this.update(cx, |panel, cx| {
-                        panel.loading_ids.remove(&node_key);
-                        match result {
-                            Ok(cols) => {
-                                if let Ok(mut cache) =
-                                    panel.app_state.read(cx).catalog_cache.write()
-                                {
-                                    cache
-                                        .get_or_create(conn_id)
-                                        .set_columns(&db, &table, cols.clone());
-                                }
-                                panel
-                                    .cache
-                                    .entry(conn_id)
-                                    .or_default()
-                                    .db_caches
-                                    .entry(db)
-                                    .or_default()
-                                    .table_details
-                                    .entry(table)
-                                    .or_default()
-                                    .columns = Some(cols);
-                            }
-                            Err(err) => {
-                                panel.error_by_node.insert(node_key, err.to_string());
-                            }
-                        }
-                        panel.rebuild_tree(cx);
-                    });
-                })
-                .detach();
-            }
-            TableSubFolder::Indexes => {
-                let (_cancel, rx) = run_db_op(
-                    &app_state,
-                    conn_id,
-                    "Loading indexes...",
-                    Some(db.clone()),
-                    RetryPolicy::ReconnectAndRetryOnce,
-                    None,
-                    move |session, _cancel| {
-                        let d = db_task.clone();
-                        let t = table_task.clone();
-                        async move { session.list_indexes(&d, &t).await }
-                    },
-                    cx,
-                );
-                cx.spawn(async move |this, cx| {
-                    let (result, _) = rx.await.unwrap_or_else(|_| {
-                        (
-                            Err(rbeaver_core::CoreError::ConnectionFailed(
-                                "Background index load was aborted".to_string(),
-                            )),
-                            std::time::Duration::ZERO,
-                        )
-                    });
-                    let _ = this.update(cx, |panel, cx| {
-                        panel.loading_ids.remove(&node_key);
-                        match result {
-                            Ok(idxs) => {
-                                panel
-                                    .cache
-                                    .entry(conn_id)
-                                    .or_default()
-                                    .db_caches
-                                    .entry(db)
-                                    .or_default()
-                                    .table_details
-                                    .entry(table)
-                                    .or_default()
-                                    .indexes = Some(idxs);
                             }
                             Err(err) => {
                                 panel.error_by_node.insert(node_key, err.to_string());
@@ -1390,111 +1160,9 @@ impl NavigatorPanel {
             table: table_name.to_owned(),
         }
         .encode();
-        let table_key_str = table_key.to_string();
-
-        let cols_key = NavNodeKey::TableFolder {
-            conn_id,
-            db: db_name.to_owned(),
-            table: table_name.to_owned(),
-            kind: TableSubFolder::Columns,
-        }
-        .encode();
-        let cols_key_str = cols_key.to_string();
-
-        let idxs_key = NavNodeKey::TableFolder {
-            conn_id,
-            db: db_name.to_owned(),
-            table: table_name.to_owned(),
-            kind: TableSubFolder::Indexes,
-        }
-        .encode();
-        let idxs_key_str = idxs_key.to_string();
-
-        let tc = self
-            .cache
-            .get(&conn_id)
-            .and_then(|c| c.db_caches.get(db_name))
-            .and_then(|dc| dc.table_details.get(table_name));
-
-        let mut col_children = Vec::new();
-        if self.loading_ids.contains(&cols_key_str) {
-            col_children.push(
-                TreeItem::new(
-                    NavNodeKey::Info(format!("loading-{cols_key_str}")).encode(),
-                    "Loading...",
-                )
-                .disabled(true),
-            );
-        } else if let Some(err) = self.error_by_node.get(&cols_key_str) {
-            col_children.push(
-                TreeItem::new(
-                    NavNodeKey::Info(format!("err-{cols_key_str}")).encode(),
-                    format!("Error: {err}"),
-                )
-                .disabled(true),
-            );
-        } else if let Some(cols) = tc.and_then(|t| t.columns.as_ref()) {
-            for c in cols {
-                let pk = if c.is_primary_key { " [PK]" } else { "" };
-                col_children.push(TreeItem::new(
-                    NavNodeKey::Column {
-                        conn_id,
-                        db: db_name.to_owned(),
-                        table: table_name.to_owned(),
-                        col: c.name.clone(),
-                    }
-                    .encode(),
-                    format!("{} : {}{}", c.name, c.data_type, pk),
-                ));
-            }
-        }
-
-        let mut idx_children = Vec::new();
-        if self.loading_ids.contains(&idxs_key_str) {
-            idx_children.push(
-                TreeItem::new(
-                    NavNodeKey::Info(format!("loading-{idxs_key_str}")).encode(),
-                    "Loading...",
-                )
-                .disabled(true),
-            );
-        } else if let Some(err) = self.error_by_node.get(&idxs_key_str) {
-            idx_children.push(
-                TreeItem::new(
-                    NavNodeKey::Info(format!("err-{idxs_key_str}")).encode(),
-                    format!("Error: {err}"),
-                )
-                .disabled(true),
-            );
-        } else if let Some(idxs) = tc.and_then(|t| t.indexes.as_ref()) {
-            for idx in idxs {
-                let cols_str = idx.columns.join(", ");
-                idx_children.push(TreeItem::new(
-                    NavNodeKey::Index {
-                        conn_id,
-                        db: db_name.to_owned(),
-                        table: table_name.to_owned(),
-                        idx: idx.name.clone(),
-                    }
-                    .encode(),
-                    format!("{} ({})", idx.name, cols_str),
-                ));
-            }
-        }
-
-        let cols_folder = TreeItem::new(cols_key, "Columns")
-            .folder(true)
-            .expanded(self.expanded_ids.contains(&cols_key_str))
-            .children(col_children);
-        let idxs_folder = TreeItem::new(idxs_key, "Indexes")
-            .folder(true)
-            .expanded(self.expanded_ids.contains(&idxs_key_str))
-            .children(idx_children);
-
+        // Leaf node: no Columns/Indexes dropdowns under tables in the sidebar.
+        // Single-clicking opens the table detail panel directly on the Data tab.
         TreeItem::new(table_key, table_name.to_owned())
-            .folder(true)
-            .expanded(self.expanded_ids.contains(&table_key_str))
-            .children([cols_folder, idxs_folder])
     }
 
     fn build_context_menu(
@@ -1681,8 +1349,8 @@ impl NavigatorPanel {
                 let tbl3 = table.clone();
 
                 menu.item(
-                    PopupMenuItem::new("Open Object Viewer")
-                        .icon(Icon::new(LucideIcon::Table).small())
+                    PopupMenuItem::new("Open Data")
+                        .icon(Icon::new(LucideIcon::Table2).small())
                         .on_click(move |_, _, cx| {
                             st1.update(cx, |s, cx| {
                                 s.request_open_object_viewer(
@@ -1705,44 +1373,14 @@ impl NavigatorPanel {
                 )
                 .separator()
                 .item(
-                    PopupMenuItem::new("Refresh Table")
+                    PopupMenuItem::new("Refresh Tables")
                         .icon(Icon::new(LucideIcon::RefreshCw).small())
                         .on_click(move |_, _, cx| {
                             panel.update(cx, |p, cx| {
                                 if let Ok(mut cache) = p.app_state.read(cx).catalog_cache.write() {
                                     cache.invalidate_table(conn_id, &db3, &tbl3);
                                 }
-                                p.load_table_folder(
-                                    conn_id,
-                                    db3.clone(),
-                                    tbl3.clone(),
-                                    TableSubFolder::Columns,
-                                    cx,
-                                );
-                                p.load_table_folder(
-                                    conn_id,
-                                    db3.clone(),
-                                    tbl3.clone(),
-                                    TableSubFolder::Indexes,
-                                    cx,
-                                );
-                            });
-                        }),
-                )
-            }
-            NavNodeKey::TableFolder {
-                conn_id,
-                db,
-                table,
-                kind,
-            } => {
-                let panel = panel_entity.clone();
-                menu.item(
-                    PopupMenuItem::new("Refresh")
-                        .icon(Icon::new(LucideIcon::RefreshCw).small())
-                        .on_click(move |_, _, cx| {
-                            panel.update(cx, |p, cx| {
-                                p.load_table_folder(conn_id, db.clone(), table.clone(), kind, cx);
+                                p.load_folder(conn_id, db3.clone(), FolderKind::Tables, cx);
                             });
                         }),
                 )
@@ -1760,8 +1398,8 @@ impl Render for NavigatorPanel {
         let sidebar_bg = theme.sidebar;
 
         let app_state = self.app_state.clone();
-        let app_state_for_menu = self.app_state.clone();
         let panel_entity = cx.entity().clone();
+        let panel_for_rows = cx.entity().clone();
         let has_connections = !self.app_state.read(cx).connections.is_empty();
 
         v_flex()
@@ -1846,11 +1484,19 @@ impl Render for NavigatorPanel {
                     .min_h_0()
                     .size_full()
                     .child(
-                        Tree::new(&self.tree_state, move |ix, entry, _selected, _window, cx| {
-                            render_tree_row(ix, entry, &app_state, cx)
+                        Tree::new(&self.tree_state, move |ix, entry, selected, _window, cx| {
+                            let panel_ref = panel_for_rows.read(cx);
+                            render_tree_row(
+                                ix,
+                                entry,
+                                selected,
+                                &app_state,
+                                &panel_ref.table_sizes,
+                                panel_ref.active_table.as_ref(),
+                                cx,
+                            )
                         })
                         .context_menu(move |_ix, entry, menu, _window, cx| {
-                            let _ = &app_state_for_menu;
                             panel_entity.update(cx, |panel, cx| {
                                 panel.build_context_menu(entry, menu, cx)
                             })
@@ -1864,13 +1510,25 @@ impl Render for NavigatorPanel {
 fn render_tree_row(
     ix: usize,
     entry: &TreeEntry,
+    selected: bool,
     app_state: &Entity<AppState>,
+    table_sizes: &HashMap<String, SharedString>,
+    active_table: Option<&(Uuid, String, String)>,
     cx: &App,
 ) -> ListItem {
     let theme = cx.theme();
     let muted = theme.muted_foreground;
     let indent = px((entry.depth() as f32) * 14.0 + 6.0);
-    let key = NavNodeKey::decode(entry.item().id.as_ref());
+    let item_id = entry.item().id.as_ref();
+    let key = NavNodeKey::decode(item_id);
+
+    let is_active_table = matches!(
+        (&key, active_table),
+        (
+            Some(NavNodeKey::Table { conn_id, db, table }),
+            Some((act_conn, act_db, act_tbl)),
+        ) if conn_id == act_conn && db == act_db && table == act_tbl
+    );
 
     let chevron = if entry.is_folder() {
         let icon = if entry.is_expanded() {
@@ -1885,8 +1543,9 @@ fn render_tree_row(
 
     let state = app_state.read(cx);
 
-    let row_content: AnyElement = match key {
+    let row_content: AnyElement = match &key {
         Some(NavNodeKey::Connection(conn_id)) => {
+            let conn_id = *conn_id;
             let conn = state.find_connection(conn_id);
             let is_connected = state.is_connected(conn_id);
             let is_connecting = state.is_connecting(conn_id);
@@ -1902,16 +1561,15 @@ fn render_tree_row(
                 .min_w_0()
                 .items_center()
                 .gap(px(6.0))
-                // Active green status dot (or amber when connecting, muted ring when offline)
                 .child(
                     div()
                         .size(px(7.0))
                         .rounded_full()
                         .flex_shrink_0()
                         .bg(if is_connected {
-                            hsla(0.39, 0.78, 0.48, 1.0)
+                            UiTokens::ok_green()
                         } else if is_connecting {
-                            hsla(0.11, 0.85, 0.55, 1.0)
+                            UiTokens::warn_amber()
                         } else {
                             env_color.opacity(0.45)
                         }),
@@ -1920,7 +1578,7 @@ fn render_tree_row(
                 .child(
                     Label::new(entry.item().label.clone())
                         .text_sm()
-                        .font_medium()
+                        .font_semibold()
                         .truncate(),
                 )
                 .child(
@@ -1931,28 +1589,24 @@ fn render_tree_row(
                         .gap(px(4.0))
                         .flex_shrink_0()
                         .when(has_ssh, |d| {
-                            d.child(Icon::new(LucideIcon::Key).xsmall().text_color(muted))
+                            d.child(Icon::new(LucideIcon::KeyRound).xsmall().text_color(muted))
                         })
                         .when(read_only, |d| {
                             d.child(Icon::new(LucideIcon::Lock).xsmall().text_color(muted))
                         })
-                        .child(
-                            Label::new(engine_badge)
-                                .text_xs()
-                                .text_color(muted),
-                        ),
+                        .child(badge_pill(engine_badge, UiTokens::db_cyan())),
                 )
                 .into_any_element()
         }
         Some(NavNodeKey::Database { conn_id, db }) => {
             let is_active = state
                 .sessions
-                .get(&conn_id)
+                .get(conn_id)
                 .and_then(|s| s.active_database.as_deref())
                 == Some(db.as_str());
             let mut lbl = Label::new(entry.item().label.clone()).text_sm().truncate();
             if is_active {
-                lbl = lbl.font_bold();
+                lbl = lbl.font_semibold().text_color(theme.foreground);
             }
             h_flex()
                 .flex_1()
@@ -1963,9 +1617,9 @@ fn render_tree_row(
                     Icon::new(LucideIcon::Database)
                         .xsmall()
                         .text_color(if is_active {
-                            hsla(0.39, 0.75, 0.50, 1.0)
+                            UiTokens::db_cyan()
                         } else {
-                            muted
+                            UiTokens::db_cyan().opacity(0.72)
                         }),
                 )
                 .child(lbl)
@@ -1984,48 +1638,41 @@ fn render_tree_row(
                     .truncate(),
             )
             .into_any_element(),
-        Some(NavNodeKey::Table { .. }) => h_flex()
-            .flex_1()
-            .min_w_0()
-            .items_center()
-            .gap(px(6.0))
-            .child(Icon::new(LucideIcon::Table).xsmall().text_color(muted))
-            .child(Label::new(entry.item().label.clone()).text_sm().truncate())
-            .into_any_element(),
-        Some(NavNodeKey::TableFolder { kind, .. }) => {
-            let icon = match kind {
-                TableSubFolder::Columns => LucideIcon::List,
-                TableSubFolder::Indexes => LucideIcon::Key,
+        Some(NavNodeKey::Table { .. }) => {
+            let size_label = table_sizes.get(item_id).cloned();
+            let highlighted = is_active_table || selected;
+            let icon_color = if highlighted {
+                UiTokens::accent_blue_light()
+            } else {
+                UiTokens::muted_dim()
             };
+            let size_color = if highlighted {
+                UiTokens::accent_blue_light().opacity(0.9)
+            } else {
+                UiTokens::muted_dim()
+            };
+
             h_flex()
                 .flex_1()
                 .min_w_0()
                 .items_center()
                 .gap(px(6.0))
-                .child(Icon::new(icon).xsmall().text_color(muted))
+                .child(Icon::new(LucideIcon::Table2).xsmall().text_color(icon_color))
                 .child(
                     Label::new(entry.item().label.clone())
-                        .text_xs()
-                        .text_color(muted),
+                        .text_sm()
+                        .when(is_active_table, |l| l.font_medium().text_color(theme.foreground))
+                        .truncate(),
                 )
+                .children(size_label.map(|sz| {
+                    Label::new(sz)
+                        .ml_auto()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(size_color)
+                }))
                 .into_any_element()
         }
-        Some(NavNodeKey::Column { .. }) => h_flex()
-            .flex_1()
-            .min_w_0()
-            .items_center()
-            .gap(px(6.0))
-            .child(Icon::new(LucideIcon::List).xsmall().text_color(muted))
-            .child(Label::new(entry.item().label.clone()).text_xs().truncate())
-            .into_any_element(),
-        Some(NavNodeKey::Index { .. }) => h_flex()
-            .flex_1()
-            .min_w_0()
-            .items_center()
-            .gap(px(6.0))
-            .child(Icon::new(LucideIcon::Key).xsmall().text_color(muted))
-            .child(Label::new(entry.item().label.clone()).text_xs().truncate())
-            .into_any_element(),
         Some(NavNodeKey::View { .. }) => h_flex()
             .flex_1()
             .min_w_0()
@@ -2073,18 +1720,23 @@ fn render_tree_row(
             .into_any_element(),
     };
 
-    let mut item = ListItem::new(ix).h(px(26.0)).pl(indent).pr(px(8.0)).child(
-        h_flex()
-            .w_full()
-            .items_center()
-            .gap(px(4.0))
-            .child(chevron)
-            .child(row_content),
-    );
+    let mut item = ListItem::new(ix)
+        .h(px(26.0))
+        .pl(indent)
+        .pr(px(10.0))
+        .when(is_active_table, |i| {
+            i.bg(UiTokens::accent_blue().opacity(0.16))
+        })
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(4.0))
+                .child(chevron)
+                .child(row_content),
+        );
 
-    if let Some(NavNodeKey::Database { conn_id, db }) =
-        NavNodeKey::decode(entry.item().id.as_ref())
-    {
+    if let Some(NavNodeKey::Database { conn_id, db }) = key {
         let st = app_state.clone();
         item = item.on_click(move |ev, _, cx| {
             if ev.click_count() >= 2 {
@@ -2093,16 +1745,13 @@ fn render_tree_row(
                 });
             }
         });
-    } else if let Some(NavNodeKey::Table { conn_id, db, table }) =
-        NavNodeKey::decode(entry.item().id.as_ref())
-    {
+    } else if let Some(NavNodeKey::Table { conn_id, db, table }) = key {
+        // Single-click opens the table detail panel directly on the Data tab.
         let st = app_state.clone();
-        item = item.on_click(move |ev, _, cx| {
-            if ev.click_count() >= 2 {
-                st.update(cx, |s, cx| {
-                    s.request_open_object_viewer(conn_id, db.clone(), Some(table.clone()), cx);
-                });
-            }
+        item = item.on_click(move |_, _, cx| {
+            st.update(cx, |s, cx| {
+                s.request_open_object_viewer(conn_id, db.clone(), Some(table.clone()), cx);
+            });
         });
     }
 
@@ -2118,7 +1767,7 @@ pub fn matches_filter(haystack: &str, needle_lower: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{FolderKind, NavNodeKey, TableSubFolder, matches_filter};
+    use super::{FolderKind, NavNodeKey, matches_filter};
     use uuid::Uuid;
 
     #[test]
@@ -2140,17 +1789,10 @@ mod tests {
                 db: "seeker".into(),
                 table: "users".into(),
             },
-            NavNodeKey::TableFolder {
+            NavNodeKey::View {
                 conn_id: id,
                 db: "seeker".into(),
-                table: "users".into(),
-                kind: TableSubFolder::Columns,
-            },
-            NavNodeKey::Column {
-                conn_id: id,
-                db: "seeker".into(),
-                table: "users".into(),
-                col: "id".into(),
+                name: "active_users".into(),
             },
         ];
 

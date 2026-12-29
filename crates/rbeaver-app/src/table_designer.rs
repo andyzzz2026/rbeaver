@@ -26,7 +26,8 @@ use gpui_kit::*;
 use rbeaver_core::{
     CheckConstraintInfo, ColumnDefinition, DEFAULT_FETCH_LIMIT, EngineKind, ForeignKeyInfo,
     IndexInfo, QueryRequest, RowDiffState, TableSchemaBuffer, TriggerInfo,
-    combine_data_type_and_length, rewrite_query_for_grid, split_data_type_and_length,
+    combine_data_type_and_length, format_compact_size, rewrite_query_for_grid,
+    split_data_type_and_length,
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -35,6 +36,11 @@ use crate::data_grid::DataGridView;
 use crate::pipeline::{RetryPolicy, run_db_op};
 use crate::sql_preview_dialog::SqlPreviewDialogView;
 use crate::state::AppState;
+use crate::ui::components::{
+    badge_pill, badge_pill_with_icon, diff_badge, hdr_cell, null_pill, segmented_tab,
+    segmented_tab_group, val_fixed, val_flex, vertical_nav_item,
+};
+use crate::ui::theme::UiTokens;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TableTopTab {
@@ -72,11 +78,11 @@ impl PropertySubTab {
 
     fn icon(self) -> LucideIcon {
         match self {
-            Self::Columns => LucideIcon::List,
-            Self::Indexes => LucideIcon::Key,
-            Self::Constraints => LucideIcon::Link,
+            Self::Columns => LucideIcon::Columns3,
+            Self::Indexes => LucideIcon::KeyRound,
+            Self::Constraints => LucideIcon::Link2,
             Self::Triggers => LucideIcon::Zap,
-            Self::Ddl => LucideIcon::Code,
+            Self::Ddl => LucideIcon::CodeXml,
         }
     }
 }
@@ -111,6 +117,7 @@ pub struct TableDesignerPanel {
     selected_trigger_row: Option<usize>,
 
     // Loading & error state for Properties
+    meta_loaded: bool,
     loading_meta: bool,
     meta_error: Option<String>,
     meta_fetch_gen: u64,
@@ -160,7 +167,7 @@ impl Panel for TableDesignerPanel {
         h_flex()
             .items_center()
             .gap(px(6.0))
-            .child(Icon::new(LucideIcon::Table).small())
+            .child(Icon::new(LucideIcon::Table2).small())
             .child(Label::new(format!("{dirty}{}.{}", self.database, self.table)).text_sm())
     }
 
@@ -204,7 +211,7 @@ impl TableDesignerPanel {
             database,
             table,
             engine,
-            top_tab: TableTopTab::Properties,
+            top_tab: TableTopTab::Data,
             prop_tab: PropertySubTab::Columns,
             columns: Vec::new(),
             indexes: Vec::new(),
@@ -218,6 +225,7 @@ impl TableDesignerPanel {
             selected_col_row: None,
             selected_idx_row: None,
             selected_trigger_row: None,
+            meta_loaded: false,
             loading_meta: false,
             meta_error: None,
             meta_fetch_gen: 0,
@@ -227,7 +235,8 @@ impl TableDesignerPanel {
             data_cancel: None,
             data_fetch_gen: 0,
         };
-        panel.load_metadata(window, cx);
+        // Default tab is `Data` — lazy-load schema metadata only when switching to `Properties`.
+        panel.load_table_data(window, cx);
         panel
     }
 
@@ -298,6 +307,7 @@ impl TableDesignerPanel {
                 panel.loading_meta = false;
                 match res {
                     Ok((cols, idxs, fks, checks, trigs, ddl)) => {
+                        panel.meta_loaded = true;
                         panel.columns = cols;
                         panel.indexes = idxs;
                         panel.foreign_keys = fks;
@@ -630,51 +640,37 @@ impl TableDesignerPanel {
     fn render_vertical_prop_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let border = theme.border;
-        let muted = theme.muted_foreground;
-        let active_bg = theme.accent;
 
         v_flex()
-            .w(px(154.0))
+            .w(px(174.0))
             .flex_shrink_0()
             .h_full()
             .bg(theme.sidebar)
             .border_r_1()
             .border_color(border)
-            .p(px(6.0))
+            .p(px(8.0))
             .gap(px(2.0))
             .children(PropertySubTab::ALL.into_iter().map(|tab| {
                 let is_active = self.prop_tab == tab;
                 let id_str = format!("tbld-prop-{}-{:?}", self.panel_id, tab);
-                h_flex()
-                    .id(SharedString::from(id_str))
-                    .h(px(28.0))
-                    .px(px(8.0))
-                    .gap(px(7.0))
-                    .items_center()
-                    .rounded(px(5.0))
-                    .cursor_pointer()
-                    .bg(if is_active {
-                        active_bg.opacity(0.22)
-                    } else {
-                        transparent_black()
-                    })
-                    .hover(|s| s.bg(active_bg.opacity(0.14)))
-                    .child(
-                        Icon::new(tab.icon())
-                            .xsmall()
-                            .text_color(if is_active { theme.foreground } else { muted }),
-                    )
-                    .child(
-                        Label::new(tab.label())
-                            .text_xs()
-                            .font_medium()
-                            .text_color(if is_active { theme.foreground } else { muted }),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.prop_tab = tab;
-                        this.ddl_copied = false;
-                        cx.notify();
-                    }))
+                let count = match tab {
+                    PropertySubTab::Columns if self.meta_loaded => Some(self.columns.len()),
+                    PropertySubTab::Indexes if self.meta_loaded => Some(self.indexes.len()),
+                    _ => None,
+                };
+                vertical_nav_item(
+                    SharedString::from(id_str),
+                    tab.icon(),
+                    tab.label(),
+                    count,
+                    is_active,
+                    theme,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.prop_tab = tab;
+                    this.ddl_copied = false;
+                    cx.notify();
+                }))
             }))
     }
 
@@ -684,9 +680,11 @@ impl TableDesignerPanel {
         let muted = theme.muted_foreground;
         let row_alt = theme.sidebar;
         let sel_bg = theme.accent.opacity(0.24);
-        let ok = hsla(0.38, 0.72, 0.48, 1.0);
-        let warn = hsla(0.11, 0.85, 0.54, 1.0);
-        let danger = hsla(0.0, 0.78, 0.56, 1.0);
+        let ok = UiTokens::ok_green();
+        let warn = UiTokens::warn_amber();
+        let pk_gold = UiTokens::pk_gold();
+        let db_cyan = UiTokens::db_cyan();
+        let danger = UiTokens::danger_red();
         let read_only = self.is_read_only(cx);
 
         let rows = self.schema_buffer.effective_columns(&self.columns);
@@ -845,37 +843,67 @@ impl TableDesignerPanel {
                                         .text_color(badge_color),
                                 ),
                             )
-                            .child(div().w(px(175.0)).flex_shrink_0().overflow_hidden().child(name_lbl))
-                            .child(val_fixed(base_type, px(130.0), muted))
+                            .child(
+                                h_flex()
+                                    .w(px(175.0))
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .overflow_hidden()
+                                    .when(row.column.is_primary_key, |r| {
+                                        r.child(
+                                            Icon::new(LucideIcon::KeyRound)
+                                                .xsmall()
+                                                .text_color(pk_gold),
+                                        )
+                                    })
+                                    .child(name_lbl),
+                            )
+                            .child(val_fixed(base_type, px(130.0), db_cyan))
                             .child(val_fixed(
                                 if len_str.is_empty() { "—".into() } else { len_str },
                                 px(76.0),
                                 muted,
                             ))
-                            .child(val_fixed(
-                                if row.column.nullable { "" } else { "NOT NULL" }.into(),
-                                px(62.0),
-                                if row.column.nullable { muted } else { warn },
-                            ))
-                            .child(val_fixed(
-                                row.column
-                                    .default_value
-                                    .as_deref()
-                                    .unwrap_or("—")
-                                    .to_string(),
-                                px(120.0),
-                                muted,
-                            ))
-                            .child(val_fixed(
-                                if row.column.is_auto_increment { "Yes" } else { "" }.into(),
-                                px(64.0),
-                                ok,
-                            ))
-                            .child(val_fixed(
-                                if row.column.is_primary_key { "PK" } else { "" }.into(),
-                                px(36.0),
-                                warn,
-                            ))
+                            .child(
+                                div().w(px(62.0)).flex_shrink_0().overflow_hidden().when(
+                                    !row.column.nullable,
+                                    |d| d.child(badge_pill("NOT NULL", warn)),
+                                ),
+                            )
+                            .child(
+                                div().w(px(120.0)).flex_shrink_0().overflow_hidden().child(
+                                    match row.column.default_value.as_deref() {
+                                        Some(v) if v.eq_ignore_ascii_case("NULL") => {
+                                            null_pill().into_any_element()
+                                        }
+                                        Some(v) => Label::new(v.to_string())
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .truncate()
+                                            .into_any_element(),
+                                        None if row.column.nullable => {
+                                            null_pill().into_any_element()
+                                        }
+                                        None => Label::new("—")
+                                            .text_xs()
+                                            .text_color(UiTokens::muted_dim())
+                                            .into_any_element(),
+                                    },
+                                ),
+                            )
+                            .child(
+                                div().w(px(64.0)).flex_shrink_0().overflow_hidden().when(
+                                    row.column.is_auto_increment,
+                                    |d| d.child(badge_pill("Yes", ok)),
+                                ),
+                            )
+                            .child(
+                                div().w(px(36.0)).flex_shrink_0().overflow_hidden().when(
+                                    row.column.is_primary_key,
+                                    |d| d.child(badge_pill_with_icon(LucideIcon::KeyRound, "PK", pk_gold)),
+                                ),
+                            )
                             .child(val_flex(
                                 row.column.comment.as_deref().unwrap_or("").to_string(),
                                 muted,
@@ -891,9 +919,9 @@ impl TableDesignerPanel {
         let muted = theme.muted_foreground;
         let row_alt = theme.sidebar;
         let sel_bg = theme.accent.opacity(0.24);
-        let ok = hsla(0.38, 0.72, 0.48, 1.0);
-        let warn = hsla(0.11, 0.85, 0.54, 1.0);
-        let danger = hsla(0.0, 0.78, 0.56, 1.0);
+        let ok = UiTokens::ok_green();
+        let warn = UiTokens::warn_amber();
+        let danger = UiTokens::danger_red();
         let read_only = self.is_read_only(cx);
 
         let rows = self.schema_buffer.effective_indexes(&self.indexes);
@@ -1024,23 +1052,37 @@ impl TableDesignerPanel {
                                         .text_color(badge_color),
                                 ),
                             )
-                            .child(div().w(px(210.0)).flex_shrink_0().overflow_hidden().child(name_lbl))
+                            .child(
+                                h_flex()
+                                    .w(px(210.0))
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .overflow_hidden()
+                                    .when(row.index.is_primary, |r| {
+                                        r.child(
+                                            Icon::new(LucideIcon::KeyRound)
+                                                .xsmall()
+                                                .text_color(UiTokens::pk_gold()),
+                                        )
+                                    })
+                                    .child(name_lbl),
+                            )
                             .child(val_fixed(row.index.columns.join(", "), px(240.0), muted))
-                            .child(val_fixed(
-                                if row.index.is_primary {
-                                    "PRIMARY".into()
-                                } else if row.index.is_unique {
-                                    "UNIQUE".into()
-                                } else {
-                                    "No".into()
-                                },
-                                px(68.0),
-                                if row.index.is_primary || row.index.is_unique {
-                                    warn
-                                } else {
-                                    muted
-                                },
-                            ))
+                            .child(
+                                div().w(px(68.0)).flex_shrink_0().overflow_hidden().child(
+                                    if row.index.is_primary {
+                                        badge_pill("PRIMARY", UiTokens::pk_gold()).into_any_element()
+                                    } else if row.index.is_unique {
+                                        badge_pill("UNIQUE", warn).into_any_element()
+                                    } else {
+                                        Label::new("No")
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .into_any_element()
+                                    },
+                                ),
+                            )
                             .child(val_fixed(
                                 row.index.index_type.as_deref().unwrap_or("BTREE").to_string(),
                                 px(96.0),
@@ -1109,15 +1151,19 @@ impl TableDesignerPanel {
                                     .border_b_1()
                                     .border_color(border.opacity(0.4))
                                     .child(val_fixed(idx.name.clone(), px(200.0), theme.foreground))
-                                    .child(val_fixed(
-                                        if idx.is_primary {
-                                            "PRIMARY KEY".into()
-                                        } else {
-                                            "UNIQUE".into()
-                                        },
-                                        px(110.0),
-                                        muted,
-                                    ))
+                                    .child(
+                                        div().w(px(110.0)).flex_shrink_0().overflow_hidden().child(
+                                            if idx.is_primary {
+                                                badge_pill_with_icon(
+                                                    LucideIcon::KeyRound,
+                                                    "PRIMARY KEY",
+                                                    UiTokens::pk_gold(),
+                                                )
+                                            } else {
+                                                badge_pill("UNIQUE", UiTokens::warn_amber())
+                                            },
+                                        ),
+                                    )
                                     .child(val_flex(idx.columns.join(", "), muted))
                             }))
                             .into_any_element()
@@ -1365,9 +1411,9 @@ impl TableDesignerPanel {
         }
         let theme = cx.theme();
         let border = theme.border;
-        let ok = hsla(0.38, 0.72, 0.48, 1.0);
-        let warn = hsla(0.11, 0.85, 0.54, 1.0);
-        let danger = hsla(0.0, 0.78, 0.56, 1.0);
+        let ok = UiTokens::ok_green();
+        let warn = UiTokens::warn_amber();
+        let danger = UiTokens::danger_red();
         let s = self.schema_buffer.summary();
 
         let mut badges: Vec<AnyElement> = Vec::new();
@@ -1444,47 +1490,100 @@ impl Render for TableDesignerPanel {
         let danger = hsla(0.0, 0.78, 0.56, 1.0);
         let read_only = self.is_read_only(cx);
 
+        let table_size_label: Option<SharedString> = self
+            .app_state
+            .read(cx)
+            .catalog_cache
+            .read()
+            .ok()
+            .and_then(|cache| {
+                cache
+                    .get(self.connection_id)
+                    .and_then(|cc| cc.tables(&self.database))
+                    .and_then(|tables| tables.iter().find(|t| t.name == self.table))
+                    .and_then(|t| {
+                        if t.data_length.is_some() || t.index_length.is_some() {
+                            let total = t
+                                .data_length
+                                .unwrap_or(0)
+                                .saturating_add(t.index_length.unwrap_or(0));
+                            Some(format_compact_size(total).into())
+                        } else {
+                            None
+                        }
+                    })
+            });
+
         let top_bar = h_flex()
-            .h(px(36.0))
+            .h(px(38.0))
             .flex_shrink_0()
-            .px(px(10.0))
-            .gap(px(6.0))
+            .px(px(12.0))
+            .gap(px(10.0))
             .items_center()
             .border_b_1()
             .border_color(border)
             .bg(sidebar_bg)
             .child(
-                Button::new("tbld-top-props")
-                    .xsmall()
-                    .when(self.top_tab == TableTopTab::Properties, |b| b.primary())
-                    .when(self.top_tab != TableTopTab::Properties, |b| b.ghost())
-                    .icon(Icon::new(LucideIcon::SlidersHorizontal).xsmall())
-                    .label("Properties")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.top_tab = TableTopTab::Properties;
-                        cx.notify();
-                    })),
+                segmented_tab_group(theme)
+                    .child(
+                        segmented_tab(
+                            "tbld-top-data",
+                            LucideIcon::Table2,
+                            "Data",
+                            self.top_tab == TableTopTab::Data,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.top_tab = TableTopTab::Data;
+                            if this.data_grid.is_none() && !this.loading_data {
+                                this.load_table_data(window, cx);
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        segmented_tab(
+                            "tbld-top-props",
+                            LucideIcon::SlidersHorizontal,
+                            "Properties",
+                            self.top_tab == TableTopTab::Properties,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.top_tab = TableTopTab::Properties;
+                            if !this.meta_loaded && !this.loading_meta {
+                                this.load_metadata(window, cx);
+                            }
+                            cx.notify();
+                        })),
+                    ),
             )
             .child(
-                Button::new("tbld-top-data")
-                    .xsmall()
-                    .when(self.top_tab == TableTopTab::Data, |b| b.primary())
-                    .when(self.top_tab != TableTopTab::Data, |b| b.ghost())
-                    .icon(Icon::new(LucideIcon::Table).xsmall())
-                    .label("Data")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.top_tab = TableTopTab::Data;
-                        if this.data_grid.is_none() && !this.loading_data {
-                            this.load_table_data(window, cx);
-                        }
-                        cx.notify();
+                h_flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(
+                        Icon::new(LucideIcon::Database)
+                            .xsmall()
+                            .text_color(UiTokens::db_cyan()),
+                    )
+                    .child(
+                        Label::new(format!("{} /", self.database))
+                            .text_xs()
+                            .text_color(muted),
+                    )
+                    .child(
+                        Label::new(self.table.clone())
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme.foreground),
+                    )
+                    .children(table_size_label.map(|sz| {
+                        Label::new(sz)
+                            .ml(px(4.0))
+                            .text_xs()
+                            .text_color(UiTokens::muted_dim())
                     })),
-            )
-            .child(
-                Label::new(format!("{}.{}", self.database, self.table))
-                    .ml(px(8.0))
-                    .text_xs()
-                    .text_color(muted),
             )
             .child(
                 h_flex()
@@ -1492,23 +1591,16 @@ impl Render for TableDesignerPanel {
                     .items_center()
                     .gap(px(6.0))
                     .when(read_only, |r| {
-                        r.child(
-                            h_flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .border_1()
-                                .border_color(border)
-                                .child(Icon::new(LucideIcon::Lock).xsmall().text_color(muted))
-                                .child(Label::new("Read-Only").text_xs().text_color(muted)),
-                        )
+                        r.child(badge_pill_with_icon(
+                            LucideIcon::Lock,
+                            "Read-Only",
+                            UiTokens::muted_dim(),
+                        ))
                     })
                     .child(
                         Button::new("tbld-refresh")
                             .xsmall()
-                            .ghost()
+                            .outline()
                             .icon(Icon::new(LucideIcon::RefreshCw).xsmall())
                             .label("Refresh")
                             .on_click(cx.listener(|this, _, window, cx| match this.top_tab {
@@ -2229,49 +2321,4 @@ fn form_field(label: impl Into<SharedString>, input: impl IntoElement) -> impl I
         .gap(px(3.0))
         .child(Label::new(label).text_xs().font_medium())
         .child(input)
-}
-
-fn hdr_cell(title: &'static str, width: Option<Pixels>, muted: Hsla) -> AnyElement {
-    let mut d = div().overflow_hidden();
-    if let Some(w) = width {
-        d = d.w(w).flex_shrink_0();
-    } else {
-        d = d.flex_1().min_w_0();
-    }
-    d.child(
-        Label::new(title)
-            .text_xs()
-            .font_semibold()
-            .text_color(muted)
-            .truncate(),
-    )
-    .into_any_element()
-}
-
-fn val_fixed(text: String, width: Pixels, color: Hsla) -> AnyElement {
-    div()
-        .w(width)
-        .flex_shrink_0()
-        .overflow_hidden()
-        .child(Label::new(text).text_xs().text_color(color).truncate())
-        .into_any_element()
-}
-
-fn val_flex(text: String, color: Hsla) -> AnyElement {
-    div()
-        .flex_1()
-        .min_w_0()
-        .overflow_hidden()
-        .child(Label::new(text).text_xs().text_color(color).truncate())
-        .into_any_element()
-}
-
-fn diff_badge(text: String, color: Hsla) -> AnyElement {
-    div()
-        .px(px(5.0))
-        .py(px(1.0))
-        .rounded(px(3.0))
-        .bg(color.opacity(0.18))
-        .child(Label::new(text).text_xs().font_semibold().text_color(color))
-        .into_any_element()
 }
