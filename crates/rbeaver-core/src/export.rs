@@ -16,6 +16,7 @@ pub enum ExportFormat {
     Tsv,
     Json,
     SqlInsert,
+    Xml,
 }
 
 impl ExportFormat {
@@ -25,6 +26,7 @@ impl ExportFormat {
             Self::Tsv => "TSV (.tsv)",
             Self::Json => "JSON (.json)",
             Self::SqlInsert => "SQL INSERT (.sql)",
+            Self::Xml => "XML (.xml)",
         }
     }
 
@@ -34,6 +36,7 @@ impl ExportFormat {
             Self::Tsv => "tsv",
             Self::Json => "json",
             Self::SqlInsert => "sql",
+            Self::Xml => "xml",
         }
     }
 }
@@ -44,9 +47,9 @@ pub struct ExportOptions {
     pub format: ExportFormat,
     /// Include column header row (CSV / TSV).
     pub include_headers: bool,
-    /// Text representation for SQL NULL values in CSV / TSV (default `""`, or `"NULL"`).
+    /// Text representation for SQL NULL values in CSV / TSV / XML (default `""`, or `"NULL"`).
     pub null_representation: String,
-    /// Target table name for `SQL INSERT` statements.
+    /// Target table name for `SQL INSERT` statements and XML root element.
     pub table_name: String,
     /// Optional schema/database qualifier for `SQL INSERT` statements.
     pub schema_name: Option<String>,
@@ -54,6 +57,8 @@ pub struct ExportOptions {
     pub engine: EngineKind,
     /// Pretty-print JSON objects on separate lines.
     pub pretty_json: bool,
+    /// Optional subset of row indices to export (preserves order without cloning the batch).
+    pub row_indices: Option<Vec<usize>>,
 }
 
 impl Default for ExportOptions {
@@ -66,6 +71,7 @@ impl Default for ExportOptions {
             schema_name: None,
             engine: EngineKind::PostgreSql,
             pretty_json: true,
+            row_indices: None,
         }
     }
 }
@@ -101,6 +107,18 @@ pub fn export_batch_to_writer<W: Write>(
         ExportFormat::Tsv => export_delimited(batch, options, b'\t', writer),
         ExportFormat::Json => export_json(batch, options, writer),
         ExportFormat::SqlInsert => export_sql_insert(batch, options, writer),
+        ExportFormat::Xml => export_xml(batch, options, writer),
+    }
+}
+
+fn selected_rows_iter(batch: &ResultBatch, options: &ExportOptions) -> Vec<usize> {
+    match &options.row_indices {
+        Some(indices) => indices
+            .iter()
+            .copied()
+            .filter(|&r| r < batch.row_count)
+            .collect(),
+        None => (0..batch.row_count).collect(),
     }
 }
 
@@ -127,7 +145,9 @@ fn export_delimited<W: Write>(
             .map_err(|e| CoreError::Io(e.to_string()))?;
     }
 
-    for row in 0..batch.row_count {
+    let rows = selected_rows_iter(batch, options);
+    for row in &rows {
+        let row = *row;
         for col in 0..col_count {
             if col > 0 {
                 writer
@@ -149,7 +169,19 @@ fn export_delimited<W: Write>(
             .map_err(|e| CoreError::Io(e.to_string()))?;
     }
 
-    Ok(batch.row_count)
+    Ok(rows.len())
+}
+
+/// Formats a slice of field values as a single RFC-4180 CSV line (without trailing newline).
+pub fn format_csv_row(fields: &[String]) -> String {
+    let mut buf = Vec::with_capacity(fields.iter().map(|s| s.len() + 3).sum());
+    for (idx, field) in fields.iter().enumerate() {
+        if idx > 0 {
+            buf.push(b',');
+        }
+        let _ = write_delimited_field(&mut buf, field, ',');
+    }
+    String::from_utf8(buf).unwrap_or_default()
 }
 
 fn write_delimited_field<W: Write>(writer: &mut W, field: &str, delimiter: char) -> CoreResult<()> {
@@ -193,16 +225,17 @@ fn export_json<W: Write>(
     writer: &mut W,
 ) -> CoreResult<usize> {
     let col_count = batch.columns.len();
+    let rows = selected_rows_iter(batch, options);
     writer
-        .write_all(if options.pretty_json && batch.row_count > 0 {
+        .write_all(if options.pretty_json && !rows.is_empty() {
             b"[\n"
         } else {
             b"["
         })
         .map_err(|e| CoreError::Io(e.to_string()))?;
 
-    for row in 0..batch.row_count {
-        if row > 0 {
+    for (idx, &row) in rows.iter().enumerate() {
+        if idx > 0 {
             writer
                 .write_all(if options.pretty_json { b",\n" } else { b"," })
                 .map_err(|e| CoreError::Io(e.to_string()))?;
@@ -269,14 +302,14 @@ fn export_json<W: Write>(
     }
 
     writer
-        .write_all(if options.pretty_json && batch.row_count > 0 {
+        .write_all(if options.pretty_json && !rows.is_empty() {
             b"\n]\n"
         } else {
             b"]\n"
         })
         .map_err(|e| CoreError::Io(e.to_string()))?;
 
-    Ok(batch.row_count)
+    Ok(rows.len())
 }
 
 fn export_sql_insert<W: Write>(
@@ -305,7 +338,8 @@ fn export_sql_insert<W: Write>(
         .collect::<Vec<_>>()
         .join(", ");
 
-    for row in 0..batch.row_count {
+    let rows = selected_rows_iter(batch, options);
+    for &row in &rows {
         write!(writer, "INSERT INTO {qualified_table} ({cols_sql}) VALUES (")
             .map_err(|e| CoreError::Io(e.to_string()))?;
         for col in 0..col_count {
@@ -325,7 +359,109 @@ fn export_sql_insert<W: Write>(
             .map_err(|e| CoreError::Io(e.to_string()))?;
     }
 
-    Ok(batch.row_count)
+    Ok(rows.len())
+}
+
+fn sanitize_xml_tag(name: &str, fallback: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return fallback.to_string();
+    }
+    let mut out = String::with_capacity(trimmed.len() + 1);
+    for (idx, ch) in trimmed.chars().enumerate() {
+        let valid = if idx == 0 {
+            ch.is_ascii_alphabetic() || ch == '_'
+        } else {
+            ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.'
+        };
+        if valid {
+            out.push(ch);
+        } else if idx == 0 && ch.is_ascii_digit() {
+            out.push('_');
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        fallback.to_string()
+    } else {
+        out
+    }
+}
+
+fn write_xml_escaped<W: Write>(writer: &mut W, text: &str) -> CoreResult<()> {
+    for ch in text.chars() {
+        let escaped = match ch {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            '\'' => "&apos;",
+            _ => {
+                let mut buf = [0u8; 4];
+                let s = ch.encode_utf8(&mut buf);
+                writer
+                    .write_all(s.as_bytes())
+                    .map_err(|e| CoreError::Io(e.to_string()))?;
+                continue;
+            }
+        };
+        writer
+            .write_all(escaped.as_bytes())
+            .map_err(|e| CoreError::Io(e.to_string()))?;
+    }
+    Ok(())
+}
+
+fn export_xml<W: Write>(
+    batch: &ResultBatch,
+    options: &ExportOptions,
+    writer: &mut W,
+) -> CoreResult<usize> {
+    let root_tag = sanitize_xml_tag(&options.table_name, "exported_table");
+    let col_tags: Vec<String> = batch
+        .columns
+        .iter()
+        .map(|c| sanitize_xml_tag(c.name.as_str(), "column"))
+        .collect();
+    let rows = selected_rows_iter(batch, options);
+
+    writer
+        .write_all(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+        .map_err(|e| CoreError::Io(e.to_string()))?;
+    writeln!(writer, "<{root_tag}>").map_err(|e| CoreError::Io(e.to_string()))?;
+
+    for &row in &rows {
+        writer
+            .write_all(b"  <DATA_RECORD>\n")
+            .map_err(|e| CoreError::Io(e.to_string()))?;
+        for (col, tag) in col_tags.iter().enumerate() {
+            match batch.get_cell(row, col) {
+                None | Some(CellValue::Null) => {
+                    if options.null_representation == "NULL" {
+                        writeln!(writer, "    <{tag}>NULL</{tag}>")
+                            .map_err(|e| CoreError::Io(e.to_string()))?;
+                    } else {
+                        writeln!(writer, "    <{tag}/>")
+                            .map_err(|e| CoreError::Io(e.to_string()))?;
+                    }
+                }
+                Some(cell) => {
+                    let s = cell.to_display_string();
+                    write!(writer, "    <{tag}>").map_err(|e| CoreError::Io(e.to_string()))?;
+                    write_xml_escaped(writer, s.as_str())?;
+                    writeln!(writer, "</{tag}>").map_err(|e| CoreError::Io(e.to_string()))?;
+                }
+            }
+        }
+        writer
+            .write_all(b"  </DATA_RECORD>\n")
+            .map_err(|e| CoreError::Io(e.to_string()))?;
+    }
+
+    writeln!(writer, "</{root_tag}>").map_err(|e| CoreError::Io(e.to_string()))?;
+    Ok(rows.len())
 }
 
 /// Inserts ASCII thousands separators (`,`) into an integer or decimal numeric string.
@@ -541,4 +677,140 @@ pub fn format_aligned_text_separator(widths: &[usize]) -> String {
         out.push('+');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::result::ColumnMeta;
+
+    fn sample_batch() -> ResultBatch {
+        let cols = vec![
+            ColumnMeta::simple("id", ColumnType::Integer, "INT"),
+            ColumnMeta::simple("title", ColumnType::Text, "VARCHAR(100)"),
+            ColumnMeta::simple("note", ColumnType::Text, "TEXT"),
+            ColumnMeta::simple("1bad tag!", ColumnType::Text, "TEXT"),
+        ];
+        let mut batch = ResultBatch::new(cols, 3);
+        batch
+            .push_row(vec![
+                CellValue::Int(1),
+                CellValue::Text("A & B <C> \"D\" 'E'".into()),
+                CellValue::Null,
+                CellValue::Text("x".into()),
+            ])
+            .unwrap();
+        batch
+            .push_row(vec![
+                CellValue::Int(2),
+                CellValue::Text("Second".into()),
+                CellValue::Text("ok".into()),
+                CellValue::Text("y".into()),
+            ])
+            .unwrap();
+        batch
+            .push_row(vec![
+                CellValue::Int(3),
+                CellValue::Text("Third".into()),
+                CellValue::Null,
+                CellValue::Text("z".into()),
+            ])
+            .unwrap();
+        batch
+    }
+
+    #[test]
+    fn exports_xml_with_escaping_nulls_and_sanitized_tags() {
+        let batch = sample_batch();
+        let opts = ExportOptions {
+            format: ExportFormat::Xml,
+            table_name: "booking_reference".to_string(),
+            row_indices: Some(vec![0, 2]),
+            ..Default::default()
+        };
+        let mut buf = Vec::new();
+        let count = export_batch_to_writer(&batch, &opts, &mut buf).unwrap();
+        assert_eq!(count, 2);
+        let xml = String::from_utf8(buf).unwrap();
+        assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<booking_reference>\n"));
+        assert!(xml.contains("<title>A &amp; B &lt;C&gt; &quot;D&quot; &apos;E&apos;</title>"));
+        assert!(xml.contains("<note/>"));
+        assert!(xml.contains("<_1bad_tag_>x</_1bad_tag_>"));
+        assert!(!xml.contains("Second"));
+        assert!(xml.ends_with("</booking_reference>\n"));
+    }
+
+    #[test]
+    fn exports_xml_null_as_literal_when_configured() {
+        let batch = sample_batch();
+        let opts = ExportOptions {
+            format: ExportFormat::Xml,
+            table_name: "items".to_string(),
+            null_representation: "NULL".to_string(),
+            row_indices: Some(vec![0]),
+            ..Default::default()
+        };
+        let mut buf = Vec::new();
+        export_batch_to_writer(&batch, &opts, &mut buf).unwrap();
+        let xml = String::from_utf8(buf).unwrap();
+        assert!(xml.contains("<note>NULL</note>"));
+    }
+
+    #[test]
+    fn filters_rows_for_csv_json_and_sql_insert() {
+        let batch = sample_batch();
+
+        let csv_opts = ExportOptions {
+            format: ExportFormat::Csv,
+            row_indices: Some(vec![0, 2, 999]),
+            ..Default::default()
+        };
+        let mut csv_buf = Vec::new();
+        let csv_count = export_batch_to_writer(&batch, &csv_opts, &mut csv_buf).unwrap();
+        assert_eq!(csv_count, 2);
+        let csv = String::from_utf8(csv_buf).unwrap();
+        assert!(csv.contains("Third"));
+        assert!(!csv.contains("Second"));
+
+        let json_opts = ExportOptions {
+            format: ExportFormat::Json,
+            row_indices: Some(vec![1]),
+            ..Default::default()
+        };
+        let mut json_buf = Vec::new();
+        let json_count = export_batch_to_writer(&batch, &json_opts, &mut json_buf).unwrap();
+        assert_eq!(json_count, 1);
+        let json = String::from_utf8(json_buf).unwrap();
+        assert!(json.contains("\"Second\""));
+        assert!(!json.contains("Third"));
+
+        let sql_opts = ExportOptions {
+            format: ExportFormat::SqlInsert,
+            table_name: "items".to_string(),
+            engine: EngineKind::MySql,
+            row_indices: Some(vec![2]),
+            ..Default::default()
+        };
+        let mut sql_buf = Vec::new();
+        let sql_count = export_batch_to_writer(&batch, &sql_opts, &mut sql_buf).unwrap();
+        assert_eq!(sql_count, 1);
+        let sql = String::from_utf8(sql_buf).unwrap();
+        assert!(sql.contains("Third"));
+        assert!(!sql.contains("Second"));
+    }
+
+    #[test]
+    fn formats_single_csv_row_rfc4180() {
+        let fields = vec![
+            "42".to_string(),
+            "hello, world".to_string(),
+            "say \"hi\"".to_string(),
+            String::new(),
+            "line1\nline2".to_string(),
+        ];
+        assert_eq!(
+            format_csv_row(&fields),
+            "42,\"hello, world\",\"say \"\"hi\"\"\",,\"line1\nline2\""
+        );
+    }
 }

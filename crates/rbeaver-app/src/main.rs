@@ -9,6 +9,7 @@ mod connection_dialog;
 mod data_grid;
 mod explain_view;
 mod export_dialog;
+mod generated_sql_dialog;
 mod navigator;
 mod object_viewer;
 mod pipeline;

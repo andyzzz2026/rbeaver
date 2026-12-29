@@ -14,6 +14,7 @@ pub mod result;
 pub mod safety;
 pub mod schema_diff;
 pub mod sql;
+pub mod sql_gen;
 pub mod ssh;
 pub mod table_designer;
 pub mod transaction;
@@ -48,7 +49,7 @@ pub use explain::{
 pub use export::{
     ExportFormat, ExportOptions, compute_text_column_widths, export_batch_to_file,
     export_batch_to_writer, format_aligned_text_line, format_aligned_text_separator,
-    format_cell_for_grid, format_number_with_separators, is_numeric_column_type,
+    format_cell_for_grid, format_csv_row, format_number_with_separators, is_numeric_column_type,
 };
 pub use external_driver::{
     DriverCapabilities, DriverRegistry, DriverRegistryManifest, ExternalDriverAdapter,
@@ -75,6 +76,10 @@ pub use sql::{
     infer_result_tab_title, infer_source_table_name, is_mutating_statement,
     requires_pinned_session, rewrite_query_for_grid, rewrite_query_with_filter_and_sort,
     split_statements, statement_at_cursor, transaction_boundary_transition,
+};
+pub use sql_gen::{
+    GenerateSqlKind, SqlGenTarget, generate_fallback_create_table_sql, generate_sql_for_rows,
+    quote_sql_ident_smart,
 };
 pub use ssh::SshTunnel;
 pub use table_designer::{

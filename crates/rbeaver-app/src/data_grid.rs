@@ -2,6 +2,7 @@
 //! server-side column header sorting (`Order by <col> ASC/DESC`), SQL Filter Bar,
 //! pagination (default `200`), view modes (`Grid` / `Text` / `Record`), and streaming export.
 
+use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::{Arc, RwLock};
 
@@ -13,7 +14,7 @@ use gpui_kit::component::input::{
     Editor, EditorState, Input, InputEvent, InputState, highlight_characters,
 };
 use gpui_kit::component::label::Label;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::theme::ActiveTheme as _;
@@ -21,12 +22,13 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rbeaver_core::{
-    CellValue, ColumnMeta, ColumnType, DEFAULT_FETCH_LIMIT, EditBuffer, EngineKind,
-    FilterColumnHint, GridEditability, GridSortSpec, QueryRequest, ResultBatch, SortDirection,
-    check_grid_editability, check_read_only, compute_text_column_widths,
-    format_aligned_text_line, format_aligned_text_separator, format_cell_for_grid,
-    format_cell_value_for_grid, infer_source_table_name, is_numeric_column_type,
-    parse_cell_input, rewrite_query_for_grid,
+    CellValue, ColumnMeta, ColumnType, DEFAULT_FETCH_LIMIT, EditBuffer, EngineKind, ExportFormat,
+    ExportOptions, FilterColumnHint, GenerateSqlKind, GridEditability, GridSortSpec, QueryRequest,
+    ResultBatch, SortDirection, SqlGenTarget, check_grid_editability, check_read_only,
+    compute_text_column_widths, export_batch_to_writer, format_aligned_text_line,
+    format_aligned_text_separator, format_cell_for_grid, format_cell_value_for_grid,
+    format_csv_row, generate_fallback_create_table_sql, generate_sql_for_rows,
+    infer_source_table_name, is_numeric_column_type, parse_cell_input, rewrite_query_for_grid,
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -35,9 +37,11 @@ use crate::completion_provider::{
     SqlCompletionBinding, SqlCompletionProvider, trigger_smart_autocomplete,
 };
 use crate::export_dialog::ExportDialogView;
+use crate::generated_sql_dialog::GeneratedSqlDialogView;
 use crate::pipeline::{RetryPolicy, run_db_op};
 use crate::sql_preview_dialog::SqlPreviewDialogView;
 use crate::state::AppState;
+use crate::tokio_bridge::TokioBridge;
 use crate::ui::theme::UiTokens;
 use crate::value_inspector::{InspectedCell, ValueInspectorEvent, ValueInspectorView};
 
@@ -56,10 +60,14 @@ actions!(
     rbeaver_grid,
     [
         CopySelection,
+        OpenAdvancedCopy,
+        SelectAllRows,
         MoveUp,
         MoveDown,
         MoveLeft,
         MoveRight,
+        ExtendSelectionUp,
+        ExtendSelectionDown,
         RefreshGrid,
         StartInlineEdit,
         CancelInlineEdit,
@@ -74,8 +82,18 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-c", CopySelection, Some(DATA_GRID_KEY_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-c", CopySelection, Some(DATA_GRID_KEY_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-c", OpenAdvancedCopy, Some(DATA_GRID_KEY_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-c", OpenAdvancedCopy, Some(DATA_GRID_KEY_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-a", SelectAllRows, Some(DATA_GRID_KEY_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-a", SelectAllRows, Some(DATA_GRID_KEY_CONTEXT)),
         KeyBinding::new("up", MoveUp, Some(DATA_GRID_KEY_CONTEXT)),
         KeyBinding::new("down", MoveDown, Some(DATA_GRID_KEY_CONTEXT)),
+        KeyBinding::new("shift-up", ExtendSelectionUp, Some(DATA_GRID_KEY_CONTEXT)),
+        KeyBinding::new("shift-down", ExtendSelectionDown, Some(DATA_GRID_KEY_CONTEXT)),
         KeyBinding::new("left", MoveLeft, Some(DATA_GRID_KEY_CONTEXT)),
         KeyBinding::new("right", MoveRight, Some(DATA_GRID_KEY_CONTEXT)),
         KeyBinding::new("f5", RefreshGrid, Some(DATA_GRID_KEY_CONTEXT)),
@@ -170,6 +188,9 @@ pub struct DataGridView {
     // Selection state (`selected_col == None` means entire `selected_row` is selected)
     selected_row: Option<usize>,
     selected_col: Option<usize>,
+    selected_rows: BTreeSet<usize>,
+    selection_anchor: Option<usize>,
+    context_menu_col: Option<usize>,
 
     // Inline editing & change staging (`EditBuffer`)
     edit_buffer: Arc<EditBuffer>,
@@ -234,6 +255,11 @@ impl DataGridView {
         } else {
             None
         };
+        let mut selected_rows = BTreeSet::new();
+        if let Some(r) = selected_row {
+            selected_rows.insert(r);
+        }
+        let selection_anchor = selected_row;
 
         let initial_engine = connection_id
             .and_then(|cid| app_state.read(cx).find_connection(cid))
@@ -381,6 +407,9 @@ impl DataGridView {
             grid_v_scroll: UniformListScrollHandle::new(),
             selected_row,
             selected_col,
+            selected_rows,
+            selection_anchor,
+            context_menu_col: None,
             edit_buffer: Arc::new(EditBuffer::new()),
             editing_cell: None,
             inline_input,
@@ -426,6 +455,11 @@ impl DataGridView {
         } else {
             None
         };
+        self.selected_rows.clear();
+        if let Some(r) = self.selected_row {
+            self.selected_rows.insert(r);
+        }
+        self.selection_anchor = self.selected_row;
         self.batch = batch;
         self.fetched_at = Local::now();
         Arc::make_mut(&mut self.edit_buffer).clear();
@@ -631,6 +665,9 @@ impl DataGridView {
         }
         let new_row = Arc::make_mut(&mut self.edit_buffer).add_empty_row(&self.batch);
         self.selected_row = Some(new_row);
+        self.selected_rows.clear();
+        self.selected_rows.insert(new_row);
+        self.selection_anchor = Some(new_row);
         if self.selected_col.is_none() && !self.batch.columns.is_empty() {
             self.selected_col = Some(0);
         }
@@ -650,6 +687,9 @@ impl DataGridView {
         };
         if let Some(new_row) = Arc::make_mut(&mut self.edit_buffer).duplicate_row(&self.batch, row) {
             self.selected_row = Some(new_row);
+            self.selected_rows.clear();
+            self.selected_rows.insert(new_row);
+            self.selection_anchor = Some(new_row);
             self.editing_cell = None;
             self.inspector_needs_sync = true;
             cx.notify();
@@ -673,6 +713,11 @@ impl DataGridView {
             } else {
                 Some(row.min(total - 1))
             };
+            self.selected_rows.clear();
+            if let Some(r) = self.selected_row {
+                self.selected_rows.insert(r);
+            }
+            self.selection_anchor = self.selected_row;
         }
         self.editing_cell = None;
         self.inspector_needs_sync = true;
@@ -688,6 +733,13 @@ impl DataGridView {
         {
             self.selected_row = if total == 0 { None } else { Some(total - 1) };
         }
+        self.selected_rows.retain(|&r| r < total);
+        if self.selected_rows.is_empty()
+            && let Some(r) = self.selected_row
+        {
+            self.selected_rows.insert(r);
+        }
+        self.selection_anchor = self.selected_row;
         self.last_error = None;
         self.inspector_needs_sync = true;
         self.app_state.update(cx, |s, cx| {
@@ -998,12 +1050,19 @@ impl DataGridView {
                         if new_arc.row_count == 0 {
                             grid.selected_row = None;
                             grid.selected_col = None;
+                            grid.selected_rows.clear();
+                            grid.selection_anchor = None;
                         } else {
                             let r = grid
                                 .selected_row
                                 .unwrap_or(0)
                                 .min(new_arc.row_count - 1);
                             grid.selected_row = Some(r);
+                            grid.selected_rows.retain(|&idx| idx < new_arc.row_count);
+                            if grid.selected_rows.is_empty() {
+                                grid.selected_rows.insert(r);
+                            }
+                            grid.selection_anchor = Some(r);
                             if let Some(c) = grid.selected_col {
                                 grid.selected_col = if new_arc.columns.is_empty() {
                                     None
@@ -1050,17 +1109,159 @@ impl DataGridView {
     // -------------------------------------------------------------------------
 
     fn select_cell(&mut self, row: usize, col: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        self.handle_row_click(row, col, Modifiers::default(), window, cx);
+    }
+
+    fn handle_row_click(
+        &mut self,
+        row: usize,
+        col: Option<usize>,
+        modifiers: Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let total_rows = self.edit_buffer.total_display_rows(&self.batch);
-        if row < total_rows {
-            if self.editing_cell.is_some() && self.editing_cell != col.map(|c| (row, c)) {
-                self.commit_inline_edit(window, cx);
+        if row >= total_rows {
+            return;
+        }
+        if self.editing_cell.is_some() && self.editing_cell != col.map(|c| (row, c)) {
+            self.commit_inline_edit(window, cx);
+        }
+
+        let toggle_mod = if cfg!(target_os = "macos") {
+            modifiers.platform
+        } else {
+            modifiers.control
+        };
+
+        if modifiers.shift {
+            let anchor = self.selection_anchor.unwrap_or(row).min(total_rows - 1);
+            let (start, end) = if anchor <= row {
+                (anchor, row)
+            } else {
+                (row, anchor)
+            };
+            self.selected_rows.clear();
+            for r in start..=end {
+                self.selected_rows.insert(r);
             }
             self.selected_row = Some(row);
             self.selected_col = col.filter(|&c| c < self.batch.columns.len());
-            self.inspector_needs_sync = true;
-            window.focus(&self.focus_handle, cx);
-            cx.notify();
+        } else if toggle_mod {
+            if self.selected_rows.contains(&row) {
+                if self.selected_rows.len() > 1 {
+                    self.selected_rows.remove(&row);
+                    if self.selected_row == Some(row) {
+                        self.selected_row = self.selected_rows.iter().next_back().copied();
+                    }
+                }
+            } else {
+                self.selected_rows.insert(row);
+                self.selected_row = Some(row);
+                self.selected_col = col.filter(|&c| c < self.batch.columns.len());
+                self.selection_anchor = Some(row);
+            }
+        } else {
+            self.selected_rows.clear();
+            self.selected_rows.insert(row);
+            self.selection_anchor = Some(row);
+            self.selected_row = Some(row);
+            self.selected_col = col.filter(|&c| c < self.batch.columns.len());
         }
+
+        self.inspector_needs_sync = true;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn select_all_rows(&mut self, cx: &mut Context<Self>) {
+        let total_rows = self.edit_buffer.total_display_rows(&self.batch);
+        if total_rows == 0 || self.editing_cell.is_some() {
+            return;
+        }
+        self.selected_rows.clear();
+        for r in 0..total_rows {
+            self.selected_rows.insert(r);
+        }
+        if self.selected_row.is_none() {
+            self.selected_row = Some(0);
+        }
+        if self.selection_anchor.is_none() {
+            self.selection_anchor = self.selected_row;
+        }
+        self.inspector_needs_sync = true;
+        cx.notify();
+    }
+
+    fn extend_selection_vertical(&mut self, dr: isize, cx: &mut Context<Self>) {
+        let total_rows = self.edit_buffer.total_display_rows(&self.batch);
+        if total_rows == 0 || self.editing_cell.is_some() {
+            return;
+        }
+        let cur_r = self.selected_row.unwrap_or(0) as isize;
+        let next_r = (cur_r + dr).clamp(0, (total_rows - 1) as isize) as usize;
+        let anchor = self.selection_anchor.unwrap_or(cur_r.max(0) as usize).min(total_rows - 1);
+        let (start, end) = if anchor <= next_r {
+            (anchor, next_r)
+        } else {
+            (next_r, anchor)
+        };
+        self.selected_rows.clear();
+        for r in start..=end {
+            self.selected_rows.insert(r);
+        }
+        self.selected_row = Some(next_r);
+        self.selection_anchor = Some(anchor);
+        self.inspector_needs_sync = true;
+        cx.notify();
+    }
+
+    fn ensure_row_selected_for_context_menu(
+        &mut self,
+        row: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let total_rows = self.edit_buffer.total_display_rows(&self.batch);
+        if row >= total_rows {
+            return;
+        }
+        let target_col = self
+            .context_menu_col
+            .filter(|&c| c < self.batch.columns.len());
+        if !self.selected_rows.contains(&row) {
+            self.selected_rows.clear();
+            self.selected_rows.insert(row);
+            self.selected_row = Some(row);
+            self.selection_anchor = Some(row);
+            self.selected_col = target_col;
+        } else if self.selected_rows.len() == 1 {
+            if target_col.is_none() {
+                self.selected_col = None;
+            } else if self.selected_col.is_some() {
+                self.selected_col = target_col;
+            }
+        }
+        self.inspector_needs_sync = true;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn ordered_selected_rows(&self) -> Vec<usize> {
+        let total_rows = self.edit_buffer.total_display_rows(&self.batch);
+        let mut rows: Vec<usize> = self
+            .selected_rows
+            .iter()
+            .copied()
+            .filter(|&r| r < total_rows)
+            .collect();
+        if rows.is_empty()
+            && let Some(r) = self.selected_row
+            && r < total_rows
+        {
+            rows.push(r);
+        }
+        rows
     }
 
     fn move_selection(&mut self, dr: isize, dc: isize, cx: &mut Context<Self>) {
@@ -1074,43 +1275,160 @@ impl DataGridView {
         let next_c = (cur_c + dc).clamp(0, (self.batch.columns.len() - 1) as isize) as usize;
         self.selected_row = Some(next_r);
         self.selected_col = Some(next_c);
+        self.selected_rows.clear();
+        self.selected_rows.insert(next_r);
+        self.selection_anchor = Some(next_r);
         self.inspector_needs_sync = true;
         cx.notify();
     }
 
     fn copy_selection_to_clipboard(&mut self, cx: &mut Context<Self>) {
-        let Some(row) = self.selected_row else {
+        if self.editing_cell.is_some() {
             return;
-        };
-        if row >= self.edit_buffer.total_display_rows(&self.batch) {
+        }
+        let rows = self.ordered_selected_rows();
+        if rows.is_empty() {
             return;
         }
 
-        let copied = if let Some(col) = self.selected_col {
-            match self.edit_buffer.effective_cell(&self.batch, row, col) {
+        let (copied, status_label) = if rows.len() == 1 && self.selected_col.is_some() {
+            let row = rows[0];
+            let col = self.selected_col.unwrap();
+            let text = match self.edit_buffer.effective_cell(&self.batch, row, col) {
                 Some(cell) if !cell.is_null() => cell.to_display_string().to_string(),
                 _ => String::new(),
-            }
+            };
+            (text, "Copied cell value to clipboard".to_string())
         } else {
-            // Whole row selected -> tab-separated values
-            (0..self.batch.columns.len())
-                .map(|c| match self.edit_buffer.effective_cell(&self.batch, row, c) {
-                    Some(cell) if !cell.is_null() => cell.to_display_string().to_string(),
-                    _ => String::new(),
+            let lines: Vec<String> = rows
+                .iter()
+                .map(|&row| {
+                    let fields: Vec<String> = (0..self.batch.columns.len())
+                        .map(|c| match self.edit_buffer.effective_cell(&self.batch, row, c) {
+                            Some(cell) if !cell.is_null() => cell.to_display_string().to_string(),
+                            _ => String::new(),
+                        })
+                        .collect();
+                    format_csv_row(&fields)
                 })
-                .collect::<Vec<_>>()
-                .join("\t")
+                .collect();
+            let label = if rows.len() == 1 {
+                "Copied 1 row (CSV) to clipboard".to_string()
+            } else {
+                format!("Copied {} rows (CSV) to clipboard", rows.len())
+            };
+            (lines.join("\n"), label)
         };
 
         cx.write_to_clipboard(ClipboardItem::new_string(copied));
         self.app_state.update(cx, |s, cx| {
-            let what = if self.selected_col.is_some() {
-                "cell"
-            } else {
-                "row"
-            };
-            s.set_status(format!("Copied {what} to clipboard"), cx);
+            s.set_status(status_label, cx);
         });
+    }
+
+    fn copy_column_names(&mut self, cx: &mut Context<Self>) {
+        let text = if self.selected_rows.len() == 1
+            && let Some(col_idx) = self.selected_col
+            && let Some(col) = self.batch.columns.get(col_idx)
+        {
+            col.name.to_string()
+        } else {
+            self.batch
+                .columns
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        if text.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.app_state.update(cx, |s, cx| {
+            s.set_status("Copied column name(s) to clipboard", cx);
+        });
+    }
+
+    fn copy_row_numbers(&mut self, cx: &mut Context<Self>) {
+        let rows = self.ordered_selected_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let text = rows
+            .iter()
+            .map(|&r| (self.page_offset + (r as u64) + 1).to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.app_state.update(cx, |s, cx| {
+            s.set_status("Copied row number(s) to clipboard", cx);
+        });
+    }
+
+    fn copy_selected_as_format(&mut self, format: ExportFormat, cx: &mut Context<Self>) {
+        let rows: Vec<usize> = self
+            .ordered_selected_rows()
+            .into_iter()
+            .filter(|&r| r < self.batch.row_count)
+            .collect();
+        if rows.is_empty() {
+            return;
+        }
+        let (schema, table) = self.resolve_source_schema_and_table();
+        let engine = self.bound_engine(cx);
+        let batch = self.batch.clone();
+        let row_count = rows.len();
+        let options = ExportOptions {
+            format,
+            include_headers: true,
+            null_representation: String::new(),
+            table_name: table,
+            schema_name: schema,
+            engine,
+            pretty_json: true,
+            row_indices: Some(rows),
+        };
+        let fmt_label = match format {
+            ExportFormat::Csv => "CSV",
+            ExportFormat::Tsv => "TSV",
+            ExportFormat::Json => "JSON",
+            ExportFormat::SqlInsert => "SQL",
+            ExportFormat::Xml => "XML",
+        };
+
+        let rx = TokioBridge::spawn_blocking(move || -> Result<(String, usize), String> {
+            let mut buf = Vec::with_capacity(4096);
+            let exported =
+                export_batch_to_writer(&batch, &options, &mut buf).map_err(|e| e.to_string())?;
+            let text = String::from_utf8(buf).map_err(|e| e.to_string())?;
+            Ok((text, exported))
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |grid, cx| match res {
+                Ok((text, exported)) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    grid.app_state.update(cx, |s, cx| {
+                        s.set_status(
+                            format!("Copied {exported} row(s) as {fmt_label} to clipboard"),
+                            cx,
+                        );
+                    });
+                }
+                Err(err) => {
+                    grid.app_state.update(cx, |s, cx| {
+                        s.set_status(
+                            format!("Copy as {fmt_label} failed for {row_count} row(s): {err}"),
+                            cx,
+                        );
+                    });
+                }
+            });
+        })
+        .detach();
     }
 
     fn auto_fit_column(&mut self, col_idx: usize, cx: &mut Context<Self>) {
@@ -1133,9 +1451,17 @@ impl DataGridView {
         }
     }
 
-    fn open_export_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let table = infer_source_table_name(&self.base_sql, &self.batch.columns)
+    fn resolve_source_schema_and_table(&self) -> (Option<String>, String) {
+        let raw_table = infer_source_table_name(&self.base_sql, &self.batch.columns)
             .unwrap_or_else(|| "query_result".to_string());
+        let (split_schema, clean_table) = if let Some((s, t)) = raw_table.split_once('.') {
+            (
+                Some(s.trim_matches(|c| c == '`' || c == '"').to_string()),
+                t.trim_matches(|c| c == '`' || c == '"').to_string(),
+            )
+        } else {
+            (None, raw_table.trim_matches(|c| c == '`' || c == '"').to_string())
+        };
         let schema = self
             .batch
             .columns
@@ -1143,9 +1469,85 @@ impl DataGridView {
             .filter_map(|c| c.source_schema.as_deref())
             .find(|s| !s.is_empty())
             .map(str::to_string)
+            .or(split_schema)
             .or_else(|| self.database.clone());
+        (schema, clean_table)
+    }
+
+    fn open_export_dialog_for_selection(
+        &self,
+        default_selected_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (schema, table) = self.resolve_source_schema_and_table();
         let engine = self.bound_engine(cx);
-        ExportDialogView::open(self.batch.clone(), table, schema, engine, window, cx);
+        let selected: Vec<usize> = self
+            .ordered_selected_rows()
+            .into_iter()
+            .filter(|&r| r < self.batch.row_count)
+            .collect();
+        let selected_opt = if selected.is_empty() {
+            None
+        } else {
+            Some(selected)
+        };
+        ExportDialogView::open(
+            self.batch.clone(),
+            table,
+            schema,
+            engine,
+            selected_opt,
+            default_selected_only,
+            window,
+            cx,
+        );
+    }
+
+    fn open_generate_sql_dialog(
+        &self,
+        kind: GenerateSqlKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (schema, table) = self.resolve_source_schema_and_table();
+        let engine = self.bound_engine(cx);
+        let target = SqlGenTarget {
+            engine,
+            schema: schema.as_deref(),
+            table: &table,
+        };
+        let table_label = target.qualified_name();
+
+        if kind == GenerateSqlKind::Create {
+            let fallback_sql = generate_fallback_create_table_sql(&self.batch.columns, &target);
+            GeneratedSqlDialogView::open_create_table(
+                self.app_state.clone(),
+                self.connection_id,
+                self.database.clone(),
+                schema,
+                table,
+                engine,
+                fallback_sql,
+                window,
+                cx,
+            );
+            return;
+        }
+
+        let rows = self.ordered_selected_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let sql = generate_sql_for_rows(
+            &self.batch,
+            Some(&self.edit_buffer),
+            &rows,
+            self.selected_col,
+            &target,
+            kind,
+        );
+        GeneratedSqlDialogView::open(kind, table_label, engine, rows.len(), sql, window, cx);
     }
 
     // -------------------------------------------------------------------------
@@ -1348,6 +1750,7 @@ impl DataGridView {
         let page_offset = self.page_offset;
         let selected_row = self.selected_row;
         let selected_col = self.selected_col;
+        let selected_rows = self.selected_rows.clone();
         let grid_entity = cx.entity().downgrade();
         let grid_entity_header = cx.entity().downgrade();
         let active_sort = self.active_sort.clone();
@@ -1588,8 +1991,8 @@ impl DataGridView {
                                 let border = theme.border;
                                 let muted = theme.muted_foreground;
                                 let alt_bg = theme.sidebar.opacity(0.45);
-                                let sel_row_bg = accent.opacity(0.14);
-                                let sel_cell_bg = accent.opacity(0.24);
+                                let sel_row_bg = accent.opacity(0.24);
+                                let sel_cell_bg = accent.opacity(0.34);
                                 let dirty_cell_bg = hsla(0.11, 0.85, 0.54, 0.22);
                                 let dirty_cell_border = hsla(0.11, 0.85, 0.54, 0.75);
                                 let inserted_row_bg = hsla(0.38, 0.72, 0.48, 0.16);
@@ -1600,7 +2003,8 @@ impl DataGridView {
 
                                 range
                                     .map(|row_idx| {
-                                        let is_row_selected = selected_row == Some(row_idx);
+                                        let is_row_selected = selected_rows.contains(&row_idx);
+                                        let is_primary_row = selected_row == Some(row_idx);
                                         let is_inserted = edit_buffer_for_rows
                                             .is_row_inserted(&batch_for_rows, row_idx);
                                         let is_deleted = edit_buffer_for_rows
@@ -1617,6 +2021,8 @@ impl DataGridView {
                                             theme.background
                                         };
                                         let ge_gutter = grid_entity.clone();
+                                        let ge_gutter_r = grid_entity.clone();
+                                        let ge_ctx = grid_entity.clone();
                                         let gutter_label = if is_inserted {
                                             "+".to_string()
                                         } else if is_deleted {
@@ -1626,11 +2032,16 @@ impl DataGridView {
                                         };
 
                                         h_flex()
+                                            .id(("dg-row", row_idx))
                                             .h(px(ROW_HEIGHT_PX))
                                             .w_full()
                                             .bg(row_bg)
                                             .border_b_1()
-                                            .border_color(border.opacity(0.45))
+                                            .border_color(if is_row_selected {
+                                                accent.opacity(0.45)
+                                            } else {
+                                                border.opacity(0.45)
+                                            })
                                             // Row index gutter
                                             .child(
                                                 h_flex()
@@ -1643,19 +2054,38 @@ impl DataGridView {
                                                     .justify_end()
                                                     .border_r_1()
                                                     .border_color(border.opacity(0.65))
+                                                    .when(is_row_selected && !is_deleted && !is_inserted, |d| {
+                                                        d.border_l_2().border_color(accent)
+                                                    })
                                                     .bg(if is_deleted {
                                                         deleted_row_bg
                                                     } else if is_inserted {
                                                         inserted_row_bg
                                                     } else if is_row_selected {
-                                                        accent.opacity(0.22)
+                                                        accent.opacity(0.38)
                                                     } else {
                                                         theme.sidebar.opacity(0.55)
                                                     })
                                                     .cursor_pointer()
-                                                    .on_click(move |_, window, cx| {
+                                                    .on_mouse_down(
+                                                        MouseButton::Right,
+                                                        move |_, _, cx| {
+                                                            let _ =
+                                                                ge_gutter_r.update(cx, |g, _| {
+                                                                    g.context_menu_col = None;
+                                                                });
+                                                        },
+                                                    )
+                                                    .on_click(move |ev: &ClickEvent, window, cx| {
+                                                        let modifiers = ev.modifiers();
                                                         let _ = ge_gutter.update(cx, |g, cx| {
-                                                            g.select_cell(row_idx, None, window, cx);
+                                                            g.handle_row_click(
+                                                                row_idx,
+                                                                None,
+                                                                modifiers,
+                                                                window,
+                                                                cx,
+                                                            );
                                                         });
                                                     })
                                                     .child(
@@ -1669,11 +2099,12 @@ impl DataGridView {
                                                                 l.font_bold().text_color(deleted_fg)
                                                             })
                                                             .when(!is_inserted && !is_deleted, |l| {
-                                                                l.text_color(if is_row_selected {
-                                                                    theme.foreground
+                                                                if is_row_selected {
+                                                                    l.font_semibold()
+                                                                        .text_color(theme.foreground)
                                                                 } else {
-                                                                    muted
-                                                                })
+                                                                    l.text_color(muted)
+                                                                }
                                                             }),
                                                     ),
                                             )
@@ -1729,11 +2160,12 @@ impl DataGridView {
                                                 };
                                                 let right_align =
                                                     !is_null && is_numeric_column_type(col_type);
-                                                let is_cell_selected = is_row_selected
+                                                let is_cell_selected = is_primary_row
                                                     && selected_col == Some(col_idx);
                                                 let is_editing_here =
                                                     editing_cell == Some((row_idx, col_idx));
                                                 let ge_cell = grid_entity.clone();
+                                                let ge_cell_r = grid_entity.clone();
 
                                                 if is_editing_here {
                                                     return h_flex()
@@ -1794,17 +2226,27 @@ impl DataGridView {
                                                     })
                                                     .overflow_hidden()
                                                     .cursor_pointer()
+                                                    .on_mouse_down(
+                                                        MouseButton::Right,
+                                                        move |_, _, cx| {
+                                                            let _ = ge_cell_r.update(cx, |g, _| {
+                                                                g.context_menu_col = Some(col_idx);
+                                                            });
+                                                        },
+                                                    )
                                                     .on_click(move |ev: &ClickEvent, window, cx| {
                                                         let double_click = ev.click_count() >= 2;
+                                                        let modifiers = ev.modifiers();
                                                         let _ = ge_cell.update(cx, |g, cx| {
                                                             if double_click {
                                                                 g.begin_inline_edit(
                                                                     row_idx, col_idx, window, cx,
                                                                 );
                                                             } else {
-                                                                g.select_cell(
+                                                                g.handle_row_click(
                                                                     row_idx,
                                                                     Some(col_idx),
+                                                                    modifiers,
                                                                     window,
                                                                     cx,
                                                                 );
@@ -1827,6 +2269,191 @@ impl DataGridView {
                                                     )
                                                     .into_any_element()
                                             }))
+                                            .context_menu(move |menu: PopupMenu, window, menu_cx| {
+                                                let focus_handle = ge_ctx
+                                                    .update(menu_cx, |g, cx| {
+                                                        g.ensure_row_selected_for_context_menu(
+                                                            row_idx, window, cx,
+                                                        );
+                                                        g.focus_handle.clone()
+                                                    })
+                                                    .ok();
+                                                let ge_adv = ge_ctx.clone();
+                                                let ge_export = ge_ctx.clone();
+                                                let ge_sql = ge_ctx.clone();
+                                                let fh_sub = focus_handle.clone();
+
+                                                let menu = if let Some(fh) = focus_handle {
+                                                    menu.action_context(fh)
+                                                } else {
+                                                    menu
+                                                };
+
+                                                menu.item(
+                                                    PopupMenuItem::new("Copy")
+                                                        .icon(Icon::new(LucideIcon::Copy).xsmall())
+                                                        .action(Box::new(CopySelection)),
+                                                )
+                                                .submenu_with_icon(
+                                                    Some(
+                                                        Icon::new(LucideIcon::CopyPlus).xsmall(),
+                                                    ),
+                                                    "Advanced Copy",
+                                                    window,
+                                                    menu_cx,
+                                                    move |sub: PopupMenu, _w, _cx| {
+                                                        let sub = if let Some(fh) = fh_sub.clone() {
+                                                            sub.action_context(fh)
+                                                        } else {
+                                                            sub
+                                                        };
+                                                        let ge_cols = ge_adv.clone();
+                                                        let ge_nums = ge_adv.clone();
+                                                        let ge_csv = ge_adv.clone();
+                                                        let ge_json = ge_adv.clone();
+                                                        let ge_sql_fmt = ge_adv.clone();
+                                                        let ge_xml = ge_adv.clone();
+
+                                                        sub.item(
+                                                            PopupMenuItem::new("Advanced copy ...")
+                                                                .icon(
+                                                                    Icon::new(LucideIcon::CopyPlus)
+                                                                        .xsmall(),
+                                                                )
+                                                                .action(Box::new(OpenAdvancedCopy)),
+                                                        )
+                                                        .separator()
+                                                        .item(
+                                                            PopupMenuItem::new(
+                                                                "Copy column name(s)",
+                                                            )
+                                                            .on_click(move |_, _, cx| {
+                                                                let _ =
+                                                                    ge_cols.update(cx, |g, cx| {
+                                                                        g.copy_column_names(cx);
+                                                                    });
+                                                            }),
+                                                        )
+                                                        .item(
+                                                            PopupMenuItem::new(
+                                                                "Copy row number(s)",
+                                                            )
+                                                            .on_click(move |_, _, cx| {
+                                                                let _ =
+                                                                    ge_nums.update(cx, |g, cx| {
+                                                                        g.copy_row_numbers(cx);
+                                                                    });
+                                                            }),
+                                                        )
+                                                        .separator()
+                                                        .item(
+                                                            PopupMenuItem::new("Copy as CSV")
+                                                                .on_click(move |_, _, cx| {
+                                                                    let _ = ge_csv.update(
+                                                                        cx,
+                                                                        |g, cx| {
+                                                                            g.copy_selected_as_format(
+                                                                                ExportFormat::Csv,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                }),
+                                                        )
+                                                        .item(
+                                                            PopupMenuItem::new("Copy as JSON")
+                                                                .on_click(move |_, _, cx| {
+                                                                    let _ = ge_json.update(
+                                                                        cx,
+                                                                        |g, cx| {
+                                                                            g.copy_selected_as_format(
+                                                                                ExportFormat::Json,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                }),
+                                                        )
+                                                        .item(
+                                                            PopupMenuItem::new("Copy as SQL")
+                                                                .on_click(move |_, _, cx| {
+                                                                    let _ = ge_sql_fmt.update(
+                                                                        cx,
+                                                                        |g, cx| {
+                                                                            g.copy_selected_as_format(
+                                                                                ExportFormat::SqlInsert,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                }),
+                                                        )
+                                                        .item(
+                                                            PopupMenuItem::new("Copy as XML")
+                                                                .on_click(move |_, _, cx| {
+                                                                    let _ = ge_xml.update(
+                                                                        cx,
+                                                                        |g, cx| {
+                                                                            g.copy_selected_as_format(
+                                                                                ExportFormat::Xml,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                }),
+                                                        )
+                                                    },
+                                                )
+                                                .separator()
+                                                .item(
+                                                    PopupMenuItem::new("Export data")
+                                                        .icon(
+                                                            Icon::new(LucideIcon::Download)
+                                                                .xsmall(),
+                                                        )
+                                                        .on_click(move |_, window, cx| {
+                                                            let _ = ge_export.update(cx, |g, cx| {
+                                                                g.open_export_dialog_for_selection(
+                                                                    true, window, cx,
+                                                                );
+                                                            });
+                                                        }),
+                                                )
+                                                .separator()
+                                                .submenu_with_icon(
+                                                    Some(
+                                                        Icon::new(LucideIcon::FileCode).xsmall(),
+                                                    ),
+                                                    "Generate SQL",
+                                                    window,
+                                                    menu_cx,
+                                                    move |mut sub: PopupMenu, _w, _cx| {
+                                                        for kind in GenerateSqlKind::ALL {
+                                                            let ge_item = ge_sql.clone();
+                                                            sub = sub.item(
+                                                                PopupMenuItem::new(
+                                                                    kind.menu_label(),
+                                                                )
+                                                                .icon(
+                                                                    Icon::new(LucideIcon::CodeXml)
+                                                                        .xsmall(),
+                                                                )
+                                                                .on_click(move |_, window, cx| {
+                                                                    let _ = ge_item.update(
+                                                                        cx,
+                                                                        |g, cx| {
+                                                                            g.open_generate_sql_dialog(
+                                                                                kind, window, cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                }),
+                                                            );
+                                                        }
+                                                        sub
+                                                    },
+                                                )
+                                            })
                                             .into_any_element()
                                     })
                                     .collect()
@@ -2465,7 +3092,7 @@ impl DataGridView {
                     .ghost()
                     .disabled(self.selected_row.is_none())
                     .icon(Icon::new(LucideIcon::Copy).xsmall())
-                    .tooltip("Copy Selected Cell / Row (Ctrl+C)")
+                    .tooltip("Copy Selected Cell / Row as CSV (Ctrl+C)")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.copy_selection_to_clipboard(cx);
                     })),
@@ -2477,11 +3104,27 @@ impl DataGridView {
                     .ghost()
                     .icon(Icon::new(LucideIcon::Download).xsmall())
                     .label("Export")
-                    .tooltip("Export Result Set (CSV, TSV, JSON, SQL INSERT)")
+                    .tooltip("Export Result Set (CSV, JSON, SQL INSERT, XML, TSV)")
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_export_dialog(window, cx);
+                        this.open_export_dialog_for_selection(false, window, cx);
                     })),
             )
+            .when(self.selected_rows.len() > 1, |bar| {
+                let accent = hsla(0.58, 0.78, 0.56, 1.0);
+                bar.child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded(px(3.0))
+                        .bg(accent.opacity(0.18))
+                        .child(
+                            Label::new(format!("{} selected", self.selected_rows.len()))
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(accent),
+                        ),
+                )
+            })
             // Value Inspector Panel Toggle
             .child(
                 Button::new(("dg-inspector-toggle", uuid_key(self.grid_id)))
@@ -2582,11 +3225,23 @@ impl Render for DataGridView {
             .on_action(cx.listener(|this, _: &CopySelection, _, cx| {
                 this.copy_selection_to_clipboard(cx);
             }))
+            .on_action(cx.listener(|this, _: &OpenAdvancedCopy, window, cx| {
+                this.open_export_dialog_for_selection(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectAllRows, _, cx| {
+                this.select_all_rows(cx);
+            }))
             .on_action(cx.listener(|this, _: &MoveUp, _, cx| {
                 this.move_selection(-1, 0, cx);
             }))
             .on_action(cx.listener(|this, _: &MoveDown, _, cx| {
                 this.move_selection(1, 0, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ExtendSelectionUp, _, cx| {
+                this.extend_selection_vertical(-1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ExtendSelectionDown, _, cx| {
+                this.extend_selection_vertical(1, cx);
             }))
             .on_action(cx.listener(|this, _: &MoveLeft, _, cx| {
                 this.move_selection(0, -1, cx);

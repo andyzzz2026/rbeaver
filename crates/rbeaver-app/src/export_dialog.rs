@@ -1,4 +1,4 @@
-//! Export Data modal dialog — streams result batches to CSV, TSV, JSON, or SQL INSERT files
+//! Export Data modal dialog — streams result batches to CSV, JSON, SQL INSERT, XML, or TSV files
 //! off-thread via `TokioBridge::spawn_blocking` to avoid UI blocking and RAM spikes.
 
 use std::path::PathBuf;
@@ -36,6 +36,8 @@ enum ExportStatus {
 
 pub struct ExportDialogView {
     batch: Arc<ResultBatch>,
+    selected_rows: Vec<usize>,
+    export_selected_only: bool,
     format: ExportFormat,
     engine: EngineKind,
     include_headers: bool,
@@ -50,16 +52,28 @@ pub struct ExportDialogView {
 }
 
 impl ExportDialogView {
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         batch: Arc<ResultBatch>,
         default_table: String,
         default_schema: Option<String>,
         engine: EngineKind,
+        selected_rows: Option<Vec<usize>>,
+        default_selected_only: bool,
         window: &mut Window,
         cx: &mut App,
     ) {
         let dialog_view = cx.new(|cx| {
-            Self::new(batch, default_table, default_schema, engine, window, cx)
+            Self::new(
+                batch,
+                default_table,
+                default_schema,
+                engine,
+                selected_rows,
+                default_selected_only,
+                window,
+                cx,
+            )
         });
 
         window.open_dialog(cx, move |dialog: Dialog, _window, _cx| {
@@ -72,14 +86,19 @@ impl ExportDialogView {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new(
         batch: Arc<ResultBatch>,
         default_table: String,
         default_schema: Option<String>,
         engine: EngineKind,
+        selected_rows: Option<Vec<usize>>,
+        default_selected_only: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let selected_rows = selected_rows.unwrap_or_default();
+        let export_selected_only = default_selected_only && !selected_rows.is_empty();
         let safe_table = sanitize_filename(&default_table);
         let default_path = default_export_path(&safe_table, ExportFormat::Csv);
 
@@ -101,6 +120,8 @@ impl ExportDialogView {
 
         Self {
             batch,
+            selected_rows,
+            export_selected_only,
             format: ExportFormat::Csv,
             engine,
             include_headers: true,
@@ -151,6 +172,11 @@ impl ExportDialogView {
             },
             engine: self.engine,
             pretty_json: self.pretty_json,
+            row_indices: if self.export_selected_only && !self.selected_rows.is_empty() {
+                Some(self.selected_rows.clone())
+            } else {
+                None
+            },
         }
     }
 
@@ -246,13 +272,24 @@ impl Render for ExportDialogView {
         let muted = theme.muted_foreground;
         let is_running = matches!(self.status, ExportStatus::Running);
         let row_count = self.batch.row_count;
+        let selected_count = self.selected_rows.len();
         let col_count = self.batch.columns.len();
+        let summary_text = if self.export_selected_only && selected_count > 0 {
+            format!(
+                "Selected {selected_count} of {row_count} row(s) × {col_count} column(s) (streaming writer)"
+            )
+        } else {
+            format!(
+                "Current result set: {row_count} row(s) × {col_count} column(s) (streaming writer)"
+            )
+        };
 
         let formats = [
             ExportFormat::Csv,
-            ExportFormat::Tsv,
             ExportFormat::Json,
             ExportFormat::SqlInsert,
+            ExportFormat::Xml,
+            ExportFormat::Tsv,
         ];
 
         v_flex()
@@ -271,14 +308,22 @@ impl Render for ExportDialogView {
                     .border_color(border)
                     .bg(theme.sidebar)
                     .child(Icon::new(LucideIcon::Table).small().text_color(muted))
-                    .child(
-                        Label::new(format!(
-                            "Current result set: {row_count} row(s) × {col_count} column(s) (streaming writer)"
-                        ))
-                        .text_xs()
-                        .text_color(muted),
-                    ),
+                    .child(Label::new(summary_text).text_xs().text_color(muted)),
             )
+            // Optional selected-rows toggle
+            .when(selected_count > 0, |col| {
+                col.child(
+                    Checkbox::new("exp-selected-only")
+                        .checked(self.export_selected_only)
+                        .label(format!(
+                            "Export selected rows only ({selected_count} of {row_count} rows)"
+                        ))
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            this.export_selected_only = *checked;
+                            cx.notify();
+                        })),
+                )
+            })
             // Format selector
             .child(
                 v_flex()
@@ -397,6 +442,32 @@ impl Render for ExportDialogView {
                                         cx.notify();
                                     })),
                             ),
+                    )
+                    .into_any_element(),
+                ExportFormat::Xml => v_flex()
+                    .gap(px(8.0))
+                    .p(px(10.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(border)
+                    .child(
+                        v_flex()
+                            .gap(px(4.0))
+                            .child(
+                                Label::new("Root Element / Table Name")
+                                    .text_xs()
+                                    .text_color(muted),
+                            )
+                            .child(Input::new(&self.table_input).small()),
+                    )
+                    .child(
+                        Checkbox::new("exp-xml-null-literal")
+                            .checked(self.null_as_literal)
+                            .label("Write NULL values as <col>NULL</col> (unchecked = <col/>)")
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.null_as_literal = *checked;
+                                cx.notify();
+                            })),
                     )
                     .into_any_element(),
             })
