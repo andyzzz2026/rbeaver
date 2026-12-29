@@ -9,7 +9,7 @@ use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::list::ListItem;
-use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::theme::ActiveTheme as _;
 use gpui_kit::component::tree::{Tree, TreeEntry, TreeEvent, TreeItem, TreeState};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
@@ -85,6 +85,56 @@ impl FolderKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NavFilterScope {
+    #[default]
+    All,
+    Connection,
+    Database,
+    Schema,
+    Table,
+}
+
+impl NavFilterScope {
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Connection,
+        Self::Database,
+        Self::Schema,
+        Self::Table,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Connection => "Connection",
+            Self::Database => "Database",
+            Self::Schema => "Schema",
+            Self::Table => "Table",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Connection => "Conn",
+            Self::Database => "DB",
+            Self::Schema => "Schema",
+            Self::Table => "Table",
+        }
+    }
+
+    pub fn icon(self) -> LucideIcon {
+        match self {
+            Self::All => LucideIcon::Search,
+            Self::Connection => LucideIcon::Server,
+            Self::Database => LucideIcon::Database,
+            Self::Schema => LucideIcon::Layers,
+            Self::Table => LucideIcon::Table2,
+        }
+    }
+}
+
 /// Structured identifier encoded into every `TreeItem.id`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NavNodeKey {
@@ -93,39 +143,51 @@ pub enum NavNodeKey {
         conn_id: Uuid,
         db: String,
     },
+    Schema {
+        conn_id: Uuid,
+        db: String,
+        schema: String,
+    },
     Folder {
         conn_id: Uuid,
         db: String,
+        schema: Option<String>,
         kind: FolderKind,
     },
     Table {
         conn_id: Uuid,
         db: String,
+        schema: Option<String>,
         table: String,
     },
     View {
         conn_id: Uuid,
         db: String,
+        schema: Option<String>,
         name: String,
     },
     Routine {
         conn_id: Uuid,
         db: String,
+        schema: Option<String>,
         name: String,
     },
     Trigger {
         conn_id: Uuid,
         db: String,
+        schema: Option<String>,
         name: String,
     },
     Event {
         conn_id: Uuid,
         db: String,
+        schema: Option<String>,
         name: String,
     },
     Sequence {
         conn_id: Uuid,
         db: String,
+        schema: Option<String>,
         name: String,
     },
     Info(String),
@@ -133,32 +195,99 @@ pub enum NavNodeKey {
 
 const SEP: char = '\x1f';
 
+fn encode_opt_schema(schema: &Option<String>) -> &str {
+    schema.as_deref().unwrap_or("")
+}
+
+fn decode_opt_schema(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        None
+    } else {
+        Some(raw.to_owned())
+    }
+}
+
 impl NavNodeKey {
     pub fn encode(&self) -> SharedString {
         match self {
             Self::Connection(id) => format!("conn{SEP}{id}").into(),
             Self::Database { conn_id, db } => format!("db{SEP}{conn_id}{SEP}{db}").into(),
-            Self::Folder { conn_id, db, kind } => {
-                format!("folder{SEP}{conn_id}{SEP}{db}{SEP}{}", kind.as_str()).into()
-            }
-            Self::Table { conn_id, db, table } => {
-                format!("table{SEP}{conn_id}{SEP}{db}{SEP}{table}").into()
-            }
-            Self::View { conn_id, db, name } => {
-                format!("view{SEP}{conn_id}{SEP}{db}{SEP}{name}").into()
-            }
-            Self::Routine { conn_id, db, name } => {
-                format!("routine{SEP}{conn_id}{SEP}{db}{SEP}{name}").into()
-            }
-            Self::Trigger { conn_id, db, name } => {
-                format!("trigger{SEP}{conn_id}{SEP}{db}{SEP}{name}").into()
-            }
-            Self::Event { conn_id, db, name } => {
-                format!("event{SEP}{conn_id}{SEP}{db}{SEP}{name}").into()
-            }
-            Self::Sequence { conn_id, db, name } => {
-                format!("seq{SEP}{conn_id}{SEP}{db}{SEP}{name}").into()
-            }
+            Self::Schema {
+                conn_id,
+                db,
+                schema,
+            } => format!("schema{SEP}{conn_id}{SEP}{db}{SEP}{schema}").into(),
+            Self::Folder {
+                conn_id,
+                db,
+                schema,
+                kind,
+            } => format!(
+                "folder{SEP}{conn_id}{SEP}{db}{SEP}{}{SEP}{}",
+                encode_opt_schema(schema),
+                kind.as_str()
+            )
+            .into(),
+            Self::Table {
+                conn_id,
+                db,
+                schema,
+                table,
+            } => format!(
+                "table{SEP}{conn_id}{SEP}{db}{SEP}{}{SEP}{table}",
+                encode_opt_schema(schema)
+            )
+            .into(),
+            Self::View {
+                conn_id,
+                db,
+                schema,
+                name,
+            } => format!(
+                "view{SEP}{conn_id}{SEP}{db}{SEP}{}{SEP}{name}",
+                encode_opt_schema(schema)
+            )
+            .into(),
+            Self::Routine {
+                conn_id,
+                db,
+                schema,
+                name,
+            } => format!(
+                "routine{SEP}{conn_id}{SEP}{db}{SEP}{}{SEP}{name}",
+                encode_opt_schema(schema)
+            )
+            .into(),
+            Self::Trigger {
+                conn_id,
+                db,
+                schema,
+                name,
+            } => format!(
+                "trigger{SEP}{conn_id}{SEP}{db}{SEP}{}{SEP}{name}",
+                encode_opt_schema(schema)
+            )
+            .into(),
+            Self::Event {
+                conn_id,
+                db,
+                schema,
+                name,
+            } => format!(
+                "event{SEP}{conn_id}{SEP}{db}{SEP}{}{SEP}{name}",
+                encode_opt_schema(schema)
+            )
+            .into(),
+            Self::Sequence {
+                conn_id,
+                db,
+                schema,
+                name,
+            } => format!(
+                "seq{SEP}{conn_id}{SEP}{db}{SEP}{}{SEP}{name}",
+                encode_opt_schema(schema)
+            )
+            .into(),
             Self::Info(tag) => format!("info{SEP}{tag}").into(),
         }
     }
@@ -171,39 +300,51 @@ impl NavNodeKey {
                 conn_id: Uuid::parse_str(id).ok()?,
                 db: (*db).to_owned(),
             }),
-            ["folder", id, db, kind] => Some(Self::Folder {
+            ["schema", id, db, schema] => Some(Self::Schema {
                 conn_id: Uuid::parse_str(id).ok()?,
                 db: (*db).to_owned(),
+                schema: (*schema).to_owned(),
+            }),
+            ["folder", id, db, schema, kind] => Some(Self::Folder {
+                conn_id: Uuid::parse_str(id).ok()?,
+                db: (*db).to_owned(),
+                schema: decode_opt_schema(schema),
                 kind: FolderKind::parse(kind)?,
             }),
-            ["table", id, db, table] => Some(Self::Table {
+            ["table", id, db, schema, table] => Some(Self::Table {
                 conn_id: Uuid::parse_str(id).ok()?,
                 db: (*db).to_owned(),
+                schema: decode_opt_schema(schema),
                 table: (*table).to_owned(),
             }),
-            ["view", id, db, name] => Some(Self::View {
+            ["view", id, db, schema, name] => Some(Self::View {
                 conn_id: Uuid::parse_str(id).ok()?,
                 db: (*db).to_owned(),
+                schema: decode_opt_schema(schema),
                 name: (*name).to_owned(),
             }),
-            ["routine", id, db, name] => Some(Self::Routine {
+            ["routine", id, db, schema, name] => Some(Self::Routine {
                 conn_id: Uuid::parse_str(id).ok()?,
                 db: (*db).to_owned(),
+                schema: decode_opt_schema(schema),
                 name: (*name).to_owned(),
             }),
-            ["trigger", id, db, name] => Some(Self::Trigger {
+            ["trigger", id, db, schema, name] => Some(Self::Trigger {
                 conn_id: Uuid::parse_str(id).ok()?,
                 db: (*db).to_owned(),
+                schema: decode_opt_schema(schema),
                 name: (*name).to_owned(),
             }),
-            ["event", id, db, name] => Some(Self::Event {
+            ["event", id, db, schema, name] => Some(Self::Event {
                 conn_id: Uuid::parse_str(id).ok()?,
                 db: (*db).to_owned(),
+                schema: decode_opt_schema(schema),
                 name: (*name).to_owned(),
             }),
-            ["seq", id, db, name] => Some(Self::Sequence {
+            ["seq", id, db, schema, name] => Some(Self::Sequence {
                 conn_id: Uuid::parse_str(id).ok()?,
                 db: (*db).to_owned(),
+                schema: decode_opt_schema(schema),
                 name: (*name).to_owned(),
             }),
             ["info", tag] => Some(Self::Info((*tag).to_owned())),
@@ -215,6 +356,7 @@ impl NavNodeKey {
         match self {
             Self::Connection(id)
             | Self::Database { conn_id: id, .. }
+            | Self::Schema { conn_id: id, .. }
             | Self::Folder { conn_id: id, .. }
             | Self::Table { conn_id: id, .. }
             | Self::View { conn_id: id, .. }
@@ -228,13 +370,38 @@ impl NavNodeKey {
 }
 
 #[derive(Default)]
-struct DatabaseCache {
+struct ObjectCache {
     tables: Option<Vec<TableInfo>>,
     views: Option<Vec<ViewInfo>>,
     routines: Option<Vec<RoutineInfo>>,
     triggers: Option<Vec<TriggerInfo>>,
     events: Option<Vec<EventInfo>>,
     sequences: Option<Vec<SequenceInfo>>,
+}
+
+#[derive(Default)]
+struct DatabaseCache {
+    /// MySQL/MariaDB stores objects directly on the database.
+    objects: ObjectCache,
+    /// PostgreSQL loads schemas lazily per database.
+    schemas: Option<Vec<String>>,
+    schema_caches: HashMap<String, ObjectCache>,
+}
+
+impl DatabaseCache {
+    fn objects_for(&self, schema: Option<&str>) -> Option<&ObjectCache> {
+        match schema {
+            Some(s) => self.schema_caches.get(s),
+            None => Some(&self.objects),
+        }
+    }
+
+    fn objects_for_mut(&mut self, schema: Option<&str>) -> &mut ObjectCache {
+        match schema {
+            Some(s) => self.schema_caches.entry(s.to_owned()).or_default(),
+            None => &mut self.objects,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -249,6 +416,8 @@ pub struct NavigatorPanel {
     focus_handle: FocusHandle,
     filter_input: Entity<InputState>,
     filter_text: String,
+    filter_scope: NavFilterScope,
+    filter_exact: bool,
     tree_state: Entity<TreeState>,
     expanded_ids: HashSet<String>,
     loading_ids: HashSet<String>,
@@ -393,6 +562,8 @@ impl NavigatorPanel {
             focus_handle,
             filter_input,
             filter_text: String::new(),
+            filter_scope: NavFilterScope::All,
+            filter_exact: false,
             tree_state,
             expanded_ids: HashSet::new(),
             loading_ids: HashSet::new(),
@@ -431,25 +602,53 @@ impl NavigatorPanel {
                     self.refresh_databases(conn_id, cx);
                 }
             }
-            NavNodeKey::Database { .. } => {
-                // Subfolders are static structural nodes; lazy load happens on folder expand.
+            NavNodeKey::Database { conn_id, db } => {
+                let engine = self
+                    .app_state
+                    .read(cx)
+                    .find_connection(conn_id)
+                    .map(|c| c.engine);
+                if engine == Some(EngineKind::PostgreSql) {
+                    let schemas_loaded = self
+                        .cache
+                        .get(&conn_id)
+                        .and_then(|c| c.db_caches.get(&db))
+                        .is_some_and(|dc| dc.schemas.is_some());
+                    if !schemas_loaded && !self.loading_ids.contains(&node_id) {
+                        self.load_schemas(conn_id, db, cx);
+                    } else {
+                        self.rebuild_tree(cx);
+                    }
+                } else {
+                    // MySQL/MariaDB subfolders are static structural nodes; lazy load happens on folder expand.
+                    self.rebuild_tree(cx);
+                }
+            }
+            NavNodeKey::Schema { .. } => {
+                // Subfolders under a PostgreSQL schema are static structural nodes.
                 self.rebuild_tree(cx);
             }
-            NavNodeKey::Folder { conn_id, db, kind } => {
+            NavNodeKey::Folder {
+                conn_id,
+                db,
+                schema,
+                kind,
+            } => {
                 let already_loaded = self
                     .cache
                     .get(&conn_id)
                     .and_then(|c| c.db_caches.get(&db))
-                    .is_some_and(|dc| match kind {
-                        FolderKind::Tables => dc.tables.is_some(),
-                        FolderKind::Views => dc.views.is_some(),
-                        FolderKind::Procedures => dc.routines.is_some(),
-                        FolderKind::Triggers => dc.triggers.is_some(),
-                        FolderKind::Events => dc.events.is_some(),
-                        FolderKind::Sequences => dc.sequences.is_some(),
+                    .and_then(|dc| dc.objects_for(schema.as_deref()))
+                    .is_some_and(|oc| match kind {
+                        FolderKind::Tables => oc.tables.is_some(),
+                        FolderKind::Views => oc.views.is_some(),
+                        FolderKind::Procedures => oc.routines.is_some(),
+                        FolderKind::Triggers => oc.triggers.is_some(),
+                        FolderKind::Events => oc.events.is_some(),
+                        FolderKind::Sequences => oc.sequences.is_some(),
                     });
                 if !already_loaded && !self.loading_ids.contains(&node_id) {
-                    self.load_folder(conn_id, db, kind, cx);
+                    self.load_folder(conn_id, db, schema, kind, cx);
                 }
             }
             _ => {}
@@ -509,11 +708,10 @@ impl NavigatorPanel {
         .detach();
     }
 
-    fn load_folder(&mut self, conn_id: Uuid, db: String, kind: FolderKind, cx: &mut Context<Self>) {
-        let node_key = NavNodeKey::Folder {
+    fn load_schemas(&mut self, conn_id: Uuid, db: String, cx: &mut Context<Self>) {
+        let node_key = NavNodeKey::Database {
             conn_id,
             db: db.clone(),
-            kind,
         }
         .encode()
         .to_string();
@@ -523,6 +721,74 @@ impl NavigatorPanel {
 
         let app_state = self.app_state.clone();
         let db_for_task = db.clone();
+        let (_cancel, rx) = run_db_op(
+            &app_state,
+            conn_id,
+            "Loading schemas...",
+            Some(db.clone()),
+            RetryPolicy::ReconnectAndRetryOnce,
+            None,
+            move |session, _cancel| {
+                let d = db_for_task.clone();
+                async move { session.list_schemas(&d).await }
+            },
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let (result, _) = rx.await.unwrap_or_else(|_| {
+                (
+                    Err(rbeaver_core::CoreError::ConnectionFailed(
+                        "Background schema list load was aborted".to_string(),
+                    )),
+                    std::time::Duration::ZERO,
+                )
+            });
+            let _ = this.update(cx, |panel, cx| {
+                panel.loading_ids.remove(&node_key);
+                match result {
+                    Ok(schemas) => {
+                        panel
+                            .cache
+                            .entry(conn_id)
+                            .or_default()
+                            .db_caches
+                            .entry(db)
+                            .or_default()
+                            .schemas = Some(schemas);
+                    }
+                    Err(err) => {
+                        panel.error_by_node.insert(node_key, err.to_string());
+                    }
+                }
+                panel.rebuild_tree(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn load_folder(
+        &mut self,
+        conn_id: Uuid,
+        db: String,
+        schema: Option<String>,
+        kind: FolderKind,
+        cx: &mut Context<Self>,
+    ) {
+        let node_key = NavNodeKey::Folder {
+            conn_id,
+            db: db.clone(),
+            schema: schema.clone(),
+            kind,
+        }
+        .encode()
+        .to_string();
+        self.loading_ids.insert(node_key.clone());
+        self.error_by_node.remove(&node_key);
+        self.rebuild_tree(cx);
+
+        let app_state = self.app_state.clone();
+        let target_ns = schema.clone().unwrap_or_else(|| db.clone());
+        let ns_for_task = target_ns.clone();
         match kind {
             FolderKind::Tables => {
                 let (_cancel, rx) = run_db_op(
@@ -533,7 +799,7 @@ impl NavigatorPanel {
                     RetryPolicy::ReconnectAndRetryOnce,
                     None,
                     move |session, _cancel| {
-                        let d = db_for_task.clone();
+                        let d = ns_for_task.clone();
                         async move { session.list_tables(&d).await }
                     },
                     cx,
@@ -554,12 +820,15 @@ impl NavigatorPanel {
                                 if let Ok(mut cache) =
                                     panel.app_state.read(cx).catalog_cache.write()
                                 {
-                                    cache.get_or_create(conn_id).set_tables(&db, items.clone());
+                                    cache
+                                        .get_or_create(conn_id)
+                                        .set_tables(&target_ns, items.clone());
                                 }
                                 for t in &items {
                                     let key = NavNodeKey::Table {
                                         conn_id,
                                         db: db.clone(),
+                                        schema: schema.clone(),
                                         table: t.name.clone(),
                                     }
                                     .encode()
@@ -583,6 +852,7 @@ impl NavigatorPanel {
                                     .db_caches
                                     .entry(db)
                                     .or_default()
+                                    .objects_for_mut(schema.as_deref())
                                     .tables = Some(items);
                             }
                             Err(err) => {
@@ -603,7 +873,7 @@ impl NavigatorPanel {
                     RetryPolicy::ReconnectAndRetryOnce,
                     None,
                     move |session, _cancel| {
-                        let d = db_for_task.clone();
+                        let d = ns_for_task.clone();
                         async move { session.list_views(&d).await }
                     },
                     cx,
@@ -628,6 +898,7 @@ impl NavigatorPanel {
                                     .db_caches
                                     .entry(db)
                                     .or_default()
+                                    .objects_for_mut(schema.as_deref())
                                     .views = Some(items);
                             }
                             Err(err) => {
@@ -648,7 +919,7 @@ impl NavigatorPanel {
                     RetryPolicy::ReconnectAndRetryOnce,
                     None,
                     move |session, _cancel| {
-                        let d = db_for_task.clone();
+                        let d = ns_for_task.clone();
                         async move { session.list_routines(&d).await }
                     },
                     cx,
@@ -673,6 +944,7 @@ impl NavigatorPanel {
                                     .db_caches
                                     .entry(db)
                                     .or_default()
+                                    .objects_for_mut(schema.as_deref())
                                     .routines = Some(items);
                             }
                             Err(err) => {
@@ -693,7 +965,7 @@ impl NavigatorPanel {
                     RetryPolicy::ReconnectAndRetryOnce,
                     None,
                     move |session, _cancel| {
-                        let d = db_for_task.clone();
+                        let d = ns_for_task.clone();
                         async move { session.list_triggers(&d, None).await }
                     },
                     cx,
@@ -718,6 +990,7 @@ impl NavigatorPanel {
                                     .db_caches
                                     .entry(db)
                                     .or_default()
+                                    .objects_for_mut(schema.as_deref())
                                     .triggers = Some(items);
                             }
                             Err(err) => {
@@ -738,7 +1011,7 @@ impl NavigatorPanel {
                     RetryPolicy::ReconnectAndRetryOnce,
                     None,
                     move |session, _cancel| {
-                        let d = db_for_task.clone();
+                        let d = ns_for_task.clone();
                         async move { session.list_events(&d).await }
                     },
                     cx,
@@ -763,6 +1036,7 @@ impl NavigatorPanel {
                                     .db_caches
                                     .entry(db)
                                     .or_default()
+                                    .objects_for_mut(schema.as_deref())
                                     .events = Some(items);
                             }
                             Err(err) => {
@@ -783,7 +1057,7 @@ impl NavigatorPanel {
                     RetryPolicy::ReconnectAndRetryOnce,
                     None,
                     move |session, _cancel| {
-                        let d = db_for_task.clone();
+                        let d = ns_for_task.clone();
                         async move { session.list_sequences(&d).await }
                     },
                     cx,
@@ -808,6 +1082,7 @@ impl NavigatorPanel {
                                     .db_caches
                                     .entry(db)
                                     .or_default()
+                                    .objects_for_mut(schema.as_deref())
                                     .sequences = Some(items);
                             }
                             Err(err) => {
@@ -834,15 +1109,23 @@ impl NavigatorPanel {
         let state = self.app_state.read(cx);
         let filter = self.filter_text.trim().to_lowercase();
         let has_filter = !filter.is_empty();
+        let scope = self.filter_scope;
+        let exact = self.filter_exact;
 
         let mut roots = Vec::new();
         for conn in &state.connections {
             let conn_id = conn.id;
             let conn_key = NavNodeKey::Connection(conn_id).encode();
             let conn_key_str = conn_key.to_string();
-            let conn_matches = matches_filter(&conn.name, &filter)
-                || matches_filter(&conn.host, &filter)
-                || matches_filter(conn.engine.display_name(), &filter);
+            let conn_matches = match scope {
+                NavFilterScope::All => {
+                    matches_filter_mode(&conn.name, &filter, exact)
+                        || matches_filter_mode(&conn.host, &filter, exact)
+                        || matches_filter_mode(conn.engine.display_name(), &filter, exact)
+                }
+                NavFilterScope::Connection => matches_filter_mode(&conn.name, &filter, exact),
+                NavFilterScope::Database | NavFilterScope::Schema | NavFilterScope::Table => false,
+            };
 
             let is_loading =
                 self.loading_ids.contains(&conn_key_str) || state.is_connecting(conn_id);
@@ -878,6 +1161,8 @@ impl NavigatorPanel {
                             &db.name,
                             active_db == Some(db.name.as_str()),
                             &filter,
+                            scope,
+                            exact,
                             conn_matches,
                         ) {
                             children.push(db_item);
@@ -913,6 +1198,7 @@ impl NavigatorPanel {
         roots
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_db_item(
         &self,
         conn_id: Uuid,
@@ -920,10 +1206,11 @@ impl NavigatorPanel {
         db_name: &str,
         _is_active: bool,
         filter: &str,
+        scope: NavFilterScope,
+        exact: bool,
         parent_matched: bool,
     ) -> Option<TreeItem> {
         let has_filter = !filter.is_empty();
-        let db_matches = parent_matched || matches_filter(db_name, filter);
         let db_key = NavNodeKey::Database {
             conn_id,
             db: db_name.to_owned(),
@@ -931,33 +1218,117 @@ impl NavigatorPanel {
         .encode();
         let db_key_str = db_key.to_string();
 
-        let folders: &[FolderKind] = match engine {
-            EngineKind::PostgreSql => &[
-                FolderKind::Tables,
-                FolderKind::Views,
-                FolderKind::Procedures,
-                FolderKind::Triggers,
-                FolderKind::Sequences,
-            ],
-            EngineKind::MySql | EngineKind::MariaDb => &[
-                FolderKind::Tables,
-                FolderKind::Views,
-                FolderKind::Procedures,
-                FolderKind::Triggers,
-                FolderKind::Events,
-            ],
+        if engine == EngineKind::PostgreSql {
+            let db_self_match = match scope {
+                NavFilterScope::All | NavFilterScope::Database => {
+                    matches_filter_mode(db_name, filter, exact)
+                }
+                NavFilterScope::Connection | NavFilterScope::Schema | NavFilterScope::Table => {
+                    false
+                }
+            };
+            let db_matches = parent_matched || db_self_match;
+
+            let is_loading = self.loading_ids.contains(&db_key_str);
+            let mut children = Vec::new();
+            let mut any_child_match = false;
+
+            if is_loading {
+                children.push(
+                    TreeItem::new(
+                        NavNodeKey::Info(format!("loading-{db_key_str}")).encode(),
+                        "Loading schemas...",
+                    )
+                    .disabled(true),
+                );
+            } else if let Some(err) = self.error_by_node.get(&db_key_str) {
+                children.push(
+                    TreeItem::new(
+                        NavNodeKey::Info(format!("err-{db_key_str}")).encode(),
+                        format!("Error: {err}"),
+                    )
+                    .disabled(true),
+                );
+            } else if let Some(schemas) = self
+                .cache
+                .get(&conn_id)
+                .and_then(|c| c.db_caches.get(db_name))
+                .and_then(|dc| dc.schemas.as_ref())
+            {
+                for schema_name in schemas {
+                    let (schema_item, matched) = self.build_schema_item(
+                        conn_id,
+                        db_name,
+                        schema_name,
+                        filter,
+                        scope,
+                        exact,
+                        db_matches,
+                    );
+                    if matched {
+                        any_child_match = true;
+                    }
+                    if !has_filter || db_matches || matched {
+                        children.push(schema_item);
+                    }
+                }
+                if children.is_empty() && !has_filter {
+                    children.push(
+                        TreeItem::new(
+                            NavNodeKey::Info(format!("empty-schemas-{db_key_str}")).encode(),
+                            "(no schemas)",
+                        )
+                        .disabled(true),
+                    );
+                }
+            }
+
+            if has_filter && !db_matches && !any_child_match {
+                return None;
+            }
+
+            let expanded =
+                self.expanded_ids.contains(&db_key_str) || (has_filter && any_child_match);
+            let mut item = TreeItem::new(db_key, db_name.to_owned())
+                .folder(true)
+                .expanded(expanded);
+            if !children.is_empty() {
+                item = item.children(children);
+            }
+            return Some(item);
+        }
+
+        // MySQL / MariaDB: database == schema
+        let db_self_match = match scope {
+            NavFilterScope::All | NavFilterScope::Database | NavFilterScope::Schema => {
+                matches_filter_mode(db_name, filter, exact)
+            }
+            NavFilterScope::Connection | NavFilterScope::Table => false,
         };
+        let db_matches = parent_matched || db_self_match;
+
+        let folders: &[FolderKind] = &[
+            FolderKind::Tables,
+            FolderKind::Views,
+            FolderKind::Procedures,
+            FolderKind::Triggers,
+            FolderKind::Events,
+        ];
 
         let mut folder_items = Vec::new();
         let mut any_child_match = false;
 
         for &kind in folders {
             let (folder_item, matched) =
-                self.build_folder_item(conn_id, db_name, kind, filter, db_matches);
+                self.build_folder_item(conn_id, db_name, None, kind, filter, scope, exact, db_matches);
             if matched {
                 any_child_match = true;
             }
-            if !has_filter || db_matches || matched {
+            let keep_folder = match scope {
+                NavFilterScope::Table if has_filter => kind == FolderKind::Tables && matched,
+                _ => !has_filter || db_matches || matched,
+            };
+            if keep_folder {
                 folder_items.push(folder_item);
             }
         }
@@ -976,18 +1347,94 @@ impl NavigatorPanel {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn build_schema_item(
+        &self,
+        conn_id: Uuid,
+        db_name: &str,
+        schema_name: &str,
+        filter: &str,
+        scope: NavFilterScope,
+        exact: bool,
+        parent_matched: bool,
+    ) -> (TreeItem, bool) {
+        let has_filter = !filter.is_empty();
+        let schema_self_match = match scope {
+            NavFilterScope::All | NavFilterScope::Schema => {
+                matches_filter_mode(schema_name, filter, exact)
+            }
+            NavFilterScope::Connection | NavFilterScope::Database | NavFilterScope::Table => false,
+        };
+        let schema_matches = parent_matched || schema_self_match;
+
+        let schema_key = NavNodeKey::Schema {
+            conn_id,
+            db: db_name.to_owned(),
+            schema: schema_name.to_owned(),
+        }
+        .encode();
+        let schema_key_str = schema_key.to_string();
+
+        let folders: &[FolderKind] = &[
+            FolderKind::Tables,
+            FolderKind::Views,
+            FolderKind::Procedures,
+            FolderKind::Triggers,
+            FolderKind::Sequences,
+        ];
+
+        let mut folder_items = Vec::new();
+        let mut any_child_match = false;
+
+        for &kind in folders {
+            let (folder_item, matched) = self.build_folder_item(
+                conn_id,
+                db_name,
+                Some(schema_name),
+                kind,
+                filter,
+                scope,
+                exact,
+                schema_matches,
+            );
+            if matched {
+                any_child_match = true;
+            }
+            let keep_folder = match scope {
+                NavFilterScope::Table if has_filter => kind == FolderKind::Tables && matched,
+                _ => !has_filter || schema_matches || matched,
+            };
+            if keep_folder {
+                folder_items.push(folder_item);
+            }
+        }
+
+        let expanded =
+            self.expanded_ids.contains(&schema_key_str) || (has_filter && any_child_match);
+        let item = TreeItem::new(schema_key, schema_name.to_owned())
+            .folder(true)
+            .expanded(expanded)
+            .children(folder_items);
+        (item, schema_self_match || any_child_match)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn build_folder_item(
         &self,
         conn_id: Uuid,
         db_name: &str,
+        schema_name: Option<&str>,
         kind: FolderKind,
         filter: &str,
+        scope: NavFilterScope,
+        exact: bool,
         parent_matched: bool,
     ) -> (TreeItem, bool) {
         let has_filter = !filter.is_empty();
         let folder_key = NavNodeKey::Folder {
             conn_id,
             db: db_name.to_owned(),
+            schema: schema_name.map(str::to_owned),
             kind,
         }
         .encode();
@@ -1014,37 +1461,51 @@ impl NavigatorPanel {
                 )
                 .disabled(true),
             );
-        } else if let Some(dc) = self
+        } else if let Some(oc) = self
             .cache
             .get(&conn_id)
             .and_then(|c| c.db_caches.get(db_name))
+            .and_then(|dc| dc.objects_for(schema_name))
         {
+            let schema_opt = schema_name.map(str::to_owned);
+            let match_non_table = scope == NavFilterScope::All;
             match kind {
                 FolderKind::Tables => {
-                    if let Some(tables) = &dc.tables {
+                    if let Some(tables) = &oc.tables {
                         count_suffix = format!(" ({})", tables.len());
                         for t in tables {
-                            if !has_filter || parent_matched || matches_filter(&t.name, filter) {
-                                if has_filter && matches_filter(&t.name, filter) {
+                            let is_match = (scope == NavFilterScope::All
+                                || scope == NavFilterScope::Table)
+                                && matches_filter_mode(&t.name, filter, exact);
+                            if !has_filter || parent_matched || is_match {
+                                if has_filter && is_match {
                                     any_match = true;
                                 }
-                                children.push(self.build_table_item(conn_id, db_name, &t.name));
+                                children.push(self.build_table_item(
+                                    conn_id,
+                                    db_name,
+                                    schema_opt.as_deref(),
+                                    &t.name,
+                                ));
                             }
                         }
                     }
                 }
                 FolderKind::Views => {
-                    if let Some(views) = &dc.views {
+                    if let Some(views) = &oc.views {
                         count_suffix = format!(" ({})", views.len());
                         for v in views {
-                            if !has_filter || parent_matched || matches_filter(&v.name, filter) {
-                                if has_filter && matches_filter(&v.name, filter) {
+                            let is_match =
+                                match_non_table && matches_filter_mode(&v.name, filter, exact);
+                            if !has_filter || parent_matched || is_match {
+                                if has_filter && is_match {
                                     any_match = true;
                                 }
                                 children.push(TreeItem::new(
                                     NavNodeKey::View {
                                         conn_id,
                                         db: db_name.to_owned(),
+                                        schema: schema_opt.clone(),
                                         name: v.name.clone(),
                                     }
                                     .encode(),
@@ -1055,17 +1516,20 @@ impl NavigatorPanel {
                     }
                 }
                 FolderKind::Procedures => {
-                    if let Some(routines) = &dc.routines {
+                    if let Some(routines) = &oc.routines {
                         count_suffix = format!(" ({})", routines.len());
                         for r in routines {
-                            if !has_filter || parent_matched || matches_filter(&r.name, filter) {
-                                if has_filter && matches_filter(&r.name, filter) {
+                            let is_match =
+                                match_non_table && matches_filter_mode(&r.name, filter, exact);
+                            if !has_filter || parent_matched || is_match {
+                                if has_filter && is_match {
                                     any_match = true;
                                 }
                                 children.push(TreeItem::new(
                                     NavNodeKey::Routine {
                                         conn_id,
                                         db: db_name.to_owned(),
+                                        schema: schema_opt.clone(),
                                         name: r.name.clone(),
                                     }
                                     .encode(),
@@ -1076,17 +1540,20 @@ impl NavigatorPanel {
                     }
                 }
                 FolderKind::Triggers => {
-                    if let Some(triggers) = &dc.triggers {
+                    if let Some(triggers) = &oc.triggers {
                         count_suffix = format!(" ({})", triggers.len());
                         for tr in triggers {
-                            if !has_filter || parent_matched || matches_filter(&tr.name, filter) {
-                                if has_filter && matches_filter(&tr.name, filter) {
+                            let is_match =
+                                match_non_table && matches_filter_mode(&tr.name, filter, exact);
+                            if !has_filter || parent_matched || is_match {
+                                if has_filter && is_match {
                                     any_match = true;
                                 }
                                 children.push(TreeItem::new(
                                     NavNodeKey::Trigger {
                                         conn_id,
                                         db: db_name.to_owned(),
+                                        schema: schema_opt.clone(),
                                         name: tr.name.clone(),
                                     }
                                     .encode(),
@@ -1097,17 +1564,20 @@ impl NavigatorPanel {
                     }
                 }
                 FolderKind::Events => {
-                    if let Some(events) = &dc.events {
+                    if let Some(events) = &oc.events {
                         count_suffix = format!(" ({})", events.len());
                         for ev in events {
-                            if !has_filter || parent_matched || matches_filter(&ev.name, filter) {
-                                if has_filter && matches_filter(&ev.name, filter) {
+                            let is_match =
+                                match_non_table && matches_filter_mode(&ev.name, filter, exact);
+                            if !has_filter || parent_matched || is_match {
+                                if has_filter && is_match {
                                     any_match = true;
                                 }
                                 children.push(TreeItem::new(
                                     NavNodeKey::Event {
                                         conn_id,
                                         db: db_name.to_owned(),
+                                        schema: schema_opt.clone(),
                                         name: ev.name.clone(),
                                     }
                                     .encode(),
@@ -1118,17 +1588,20 @@ impl NavigatorPanel {
                     }
                 }
                 FolderKind::Sequences => {
-                    if let Some(seqs) = &dc.sequences {
+                    if let Some(seqs) = &oc.sequences {
                         count_suffix = format!(" ({})", seqs.len());
                         for s in seqs {
-                            if !has_filter || parent_matched || matches_filter(&s.name, filter) {
-                                if has_filter && matches_filter(&s.name, filter) {
+                            let is_match =
+                                match_non_table && matches_filter_mode(&s.name, filter, exact);
+                            if !has_filter || parent_matched || is_match {
+                                if has_filter && is_match {
                                     any_match = true;
                                 }
                                 children.push(TreeItem::new(
                                     NavNodeKey::Sequence {
                                         conn_id,
                                         db: db_name.to_owned(),
+                                        schema: schema_opt.clone(),
                                         name: s.name.clone(),
                                     }
                                     .encode(),
@@ -1153,10 +1626,17 @@ impl NavigatorPanel {
         (item, any_match)
     }
 
-    fn build_table_item(&self, conn_id: Uuid, db_name: &str, table_name: &str) -> TreeItem {
+    fn build_table_item(
+        &self,
+        conn_id: Uuid,
+        db_name: &str,
+        schema_name: Option<&str>,
+        table_name: &str,
+    ) -> TreeItem {
         let table_key = NavNodeKey::Table {
             conn_id,
             db: db_name.to_owned(),
+            schema: schema_name.map(str::to_owned),
             table: table_name.to_owned(),
         }
         .encode();
@@ -1321,31 +1801,100 @@ impl NavigatorPanel {
                                 p.app_state
                                     .read(cx)
                                     .invalidate_database_cache(conn_id, &db4);
-                                p.load_folder(conn_id, db4.clone(), FolderKind::Tables, cx);
+                                p.load_folder(conn_id, db4.clone(), None, FolderKind::Tables, cx);
                             });
                         }),
                 )
             }
-            NavNodeKey::Folder { conn_id, db, kind } => {
+            NavNodeKey::Schema {
+                conn_id,
+                db,
+                schema,
+            } => {
+                let st1 = app_state.clone();
+                let schema1 = schema.clone();
+                let st2 = app_state.clone();
+                let db2 = db.clone();
+                let panel = panel_entity.clone();
+                let db3 = db.clone();
+                let schema3 = schema.clone();
+
+                menu.item(
+                    PopupMenuItem::new("New SQL Script")
+                        .icon(Icon::new(LucideIcon::Terminal).small())
+                        .on_click(move |_, _, cx| {
+                            st2.update(cx, |s, cx| {
+                                s.request_open_sql_editor(Some(conn_id), Some(db2.clone()), cx);
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Open Object Viewer")
+                        .icon(Icon::new(LucideIcon::Layers).small())
+                        .on_click(move |_, _, cx| {
+                            st1.update(cx, |s, cx| {
+                                s.request_open_object_viewer(conn_id, schema1.clone(), None, cx);
+                            });
+                        }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new("Refresh")
+                        .icon(Icon::new(LucideIcon::RefreshCw).small())
+                        .on_click(move |_, _, cx| {
+                            panel.update(cx, |p, cx| {
+                                if let Some(cc) = p.cache.get_mut(&conn_id)
+                                    && let Some(dc) = cc.db_caches.get_mut(&db3)
+                                {
+                                    dc.schema_caches.remove(&schema3);
+                                }
+                                p.app_state
+                                    .read(cx)
+                                    .invalidate_database_cache(conn_id, &schema3);
+                                p.load_folder(
+                                    conn_id,
+                                    db3.clone(),
+                                    Some(schema3.clone()),
+                                    FolderKind::Tables,
+                                    cx,
+                                );
+                            });
+                        }),
+                )
+            }
+            NavNodeKey::Folder {
+                conn_id,
+                db,
+                schema,
+                kind,
+            } => {
                 let panel = panel_entity.clone();
                 menu.item(
                     PopupMenuItem::new("Refresh")
                         .icon(Icon::new(LucideIcon::RefreshCw).small())
                         .on_click(move |_, _, cx| {
                             panel.update(cx, |p, cx| {
-                                p.load_folder(conn_id, db.clone(), kind, cx);
+                                p.load_folder(conn_id, db.clone(), schema.clone(), kind, cx);
                             });
                         }),
                 )
             }
-            NavNodeKey::Table { conn_id, db, table } => {
+            NavNodeKey::Table {
+                conn_id,
+                db,
+                schema,
+                table,
+            } => {
+                let target_ns = schema.clone().unwrap_or_else(|| db.clone());
                 let st1 = app_state.clone();
-                let db1 = db.clone();
+                let ns1 = target_ns.clone();
                 let tbl1 = table.clone();
                 let st2 = app_state.clone();
                 let db2 = db.clone();
                 let panel = panel_entity.clone();
                 let db3 = db.clone();
+                let schema3 = schema.clone();
+                let ns3 = target_ns;
                 let tbl3 = table.clone();
 
                 menu.item(
@@ -1355,7 +1904,7 @@ impl NavigatorPanel {
                             st1.update(cx, |s, cx| {
                                 s.request_open_object_viewer(
                                     conn_id,
-                                    db1.clone(),
+                                    ns1.clone(),
                                     Some(tbl1.clone()),
                                     cx,
                                 );
@@ -1378,9 +1927,15 @@ impl NavigatorPanel {
                         .on_click(move |_, _, cx| {
                             panel.update(cx, |p, cx| {
                                 if let Ok(mut cache) = p.app_state.read(cx).catalog_cache.write() {
-                                    cache.invalidate_table(conn_id, &db3, &tbl3);
+                                    cache.invalidate_table(conn_id, &ns3, &tbl3);
                                 }
-                                p.load_folder(conn_id, db3.clone(), FolderKind::Tables, cx);
+                                p.load_folder(
+                                    conn_id,
+                                    db3.clone(),
+                                    schema3.clone(),
+                                    FolderKind::Tables,
+                                    cx,
+                                );
                             });
                         }),
                 )
@@ -1400,12 +1955,20 @@ impl Render for NavigatorPanel {
         let app_state = self.app_state.clone();
         let panel_entity = cx.entity().clone();
         let panel_for_rows = cx.entity().clone();
+        let panel_for_scope = cx.entity().clone();
+        let current_scope = self.filter_scope;
+        let current_exact = self.filter_exact;
+        let scope_label = if current_exact {
+            format!("{} =", current_scope.short_label())
+        } else {
+            current_scope.short_label().to_string()
+        };
         let has_connections = !self.app_state.read(cx).connections.is_empty();
 
         v_flex()
             .size_full()
             .bg(sidebar_bg)
-            // Sidebar quick-filter + actions bar
+            // Sidebar quick-filter + scope dropdown + actions bar
             .child(
                 h_flex()
                     .gap(px(4.0))
@@ -1420,6 +1983,41 @@ impl Render for NavigatorPanel {
                                 .cleanable(true)
                                 .prefix(Icon::new(LucideIcon::Search).xsmall().text_color(muted)),
                         ),
+                    )
+                    .child(
+                        Button::new("nav-filter-scope")
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(current_scope.icon()).xsmall())
+                            .label(scope_label)
+                            .tooltip("Filter scope & exact match")
+                            .dropdown_menu(move |mut menu: PopupMenu, _window, _cx| {
+                                for scope in NavFilterScope::ALL {
+                                    let p = panel_for_scope.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(scope.label())
+                                            .icon(Icon::new(scope.icon()).small())
+                                            .checked(current_scope == scope)
+                                            .on_click(move |_, _, cx| {
+                                                p.update(cx, |panel, cx| {
+                                                    panel.filter_scope = scope;
+                                                    panel.rebuild_tree(cx);
+                                                });
+                                            }),
+                                    );
+                                }
+                                let p_exact = panel_for_scope.clone();
+                                menu.separator().item(
+                                    PopupMenuItem::new("Exact match")
+                                        .checked(current_exact)
+                                        .on_click(move |_, _, cx| {
+                                            p_exact.update(cx, |panel, cx| {
+                                                panel.filter_exact = !panel.filter_exact;
+                                                panel.rebuild_tree(cx);
+                                            });
+                                        }),
+                                )
+                            }),
                     )
                     .child(
                         Button::new("nav-new-conn")
@@ -1525,9 +2123,14 @@ fn render_tree_row(
     let is_active_table = matches!(
         (&key, active_table),
         (
-            Some(NavNodeKey::Table { conn_id, db, table }),
-            Some((act_conn, act_db, act_tbl)),
-        ) if conn_id == act_conn && db == act_db && table == act_tbl
+            Some(NavNodeKey::Table {
+                conn_id,
+                db,
+                schema,
+                table,
+            }),
+            Some((act_conn, act_ns, act_tbl)),
+        ) if conn_id == act_conn && schema.as_deref().unwrap_or(db.as_str()) == act_ns.as_str() && table == act_tbl
     );
 
     let chevron = if entry.is_folder() {
@@ -1625,6 +2228,18 @@ fn render_tree_row(
                 .child(lbl)
                 .into_any_element()
         }
+        Some(NavNodeKey::Schema { .. }) => h_flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                Icon::new(LucideIcon::Layers)
+                    .xsmall()
+                    .text_color(UiTokens::db_cyan().opacity(0.72)),
+            )
+            .child(Label::new(entry.item().label.clone()).text_sm().truncate())
+            .into_any_element(),
         Some(NavNodeKey::Folder { kind, .. }) => h_flex()
             .flex_1()
             .min_w_0()
@@ -1745,12 +2360,33 @@ fn render_tree_row(
                 });
             }
         });
-    } else if let Some(NavNodeKey::Table { conn_id, db, table }) = key {
+    } else if let Some(NavNodeKey::Schema {
+        conn_id,
+        schema,
+        ..
+    }) = key
+    {
+        let st = app_state.clone();
+        item = item.on_click(move |ev, _, cx| {
+            if ev.click_count() >= 2 {
+                st.update(cx, |s, cx| {
+                    s.request_open_object_viewer(conn_id, schema.clone(), None, cx);
+                });
+            }
+        });
+    } else if let Some(NavNodeKey::Table {
+        conn_id,
+        db,
+        schema,
+        table,
+    }) = key
+    {
         // Single-click opens the table detail panel directly on the Data tab.
+        let target_ns = schema.unwrap_or(db);
         let st = app_state.clone();
         item = item.on_click(move |_, _, cx| {
             st.update(cx, |s, cx| {
-                s.request_open_object_viewer(conn_id, db.clone(), Some(table.clone()), cx);
+                s.request_open_object_viewer(conn_id, target_ns.clone(), Some(table.clone()), cx);
             });
         });
     }
@@ -1759,15 +2395,24 @@ fn render_tree_row(
 }
 
 pub fn matches_filter(haystack: &str, needle_lower: &str) -> bool {
+    matches_filter_mode(haystack, needle_lower, false)
+}
+
+pub fn matches_filter_mode(haystack: &str, needle_lower: &str, exact: bool) -> bool {
     if needle_lower.is_empty() {
         return true;
     }
-    haystack.to_lowercase().contains(needle_lower)
+    let h = haystack.to_lowercase();
+    if exact {
+        h == needle_lower
+    } else {
+        h.contains(needle_lower)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{FolderKind, NavNodeKey, matches_filter};
+    use super::{FolderKind, NavFilterScope, NavNodeKey, matches_filter, matches_filter_mode};
     use uuid::Uuid;
 
     #[test]
@@ -1779,19 +2424,39 @@ mod tests {
                 conn_id: id,
                 db: "seeker".into(),
             },
+            NavNodeKey::Schema {
+                conn_id: id,
+                db: "postgres".into(),
+                schema: "public".into(),
+            },
             NavNodeKey::Folder {
                 conn_id: id,
                 db: "seeker".into(),
+                schema: None,
+                kind: FolderKind::Tables,
+            },
+            NavNodeKey::Folder {
+                conn_id: id,
+                db: "postgres".into(),
+                schema: Some("public".into()),
                 kind: FolderKind::Tables,
             },
             NavNodeKey::Table {
                 conn_id: id,
                 db: "seeker".into(),
+                schema: None,
+                table: "users".into(),
+            },
+            NavNodeKey::Table {
+                conn_id: id,
+                db: "postgres".into(),
+                schema: Some("public".into()),
                 table: "users".into(),
             },
             NavNodeKey::View {
                 conn_id: id,
                 db: "seeker".into(),
+                schema: None,
                 name: "active_users".into(),
             },
         ];
@@ -1809,5 +2474,24 @@ mod tests {
         assert!(matches_filter("resume_revision", "rev"));
         assert!(matches_filter("Users", "user"));
         assert!(!matches_filter("orders", "user"));
+    }
+
+    #[test]
+    fn filter_matching_supports_exact_mode() {
+        assert!(matches_filter_mode("seeker", "seeker", true));
+        assert!(matches_filter_mode("Seeker", "seeker", true));
+        assert!(!matches_filter_mode("gateway_seeker", "seeker", true));
+        assert!(matches_filter_mode("gateway_seeker", "seeker", false));
+        assert!(matches_filter_mode("anything", "", true));
+    }
+
+    #[test]
+    fn filter_scope_labels_are_defined() {
+        assert_eq!(NavFilterScope::ALL.len(), 5);
+        assert_eq!(NavFilterScope::All.label(), "All");
+        assert_eq!(NavFilterScope::Connection.label(), "Connection");
+        assert_eq!(NavFilterScope::Database.label(), "Database");
+        assert_eq!(NavFilterScope::Schema.label(), "Schema");
+        assert_eq!(NavFilterScope::Table.label(), "Table");
     }
 }
