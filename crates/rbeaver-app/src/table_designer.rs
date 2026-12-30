@@ -94,6 +94,7 @@ pub struct TableDesignerPanel {
     focus_handle: FocusHandle,
     connection_id: Uuid,
     database: String,
+    schema: Option<String>,
     table: String,
     engine: EngineKind,
 
@@ -159,16 +160,18 @@ impl BasePanel for TableDesignerPanel {
 impl Panel for TableDesignerPanel {
     fn tab_name(&self, _cx: &App) -> Option<SharedString> {
         let dirty = if self.schema_buffer.is_dirty() { "*" } else { "" };
-        Some(format!("{dirty}{}.{}", self.database, self.table).into())
+        let ns = self.schema.as_deref().unwrap_or(&self.database);
+        Some(format!("{dirty}{ns}.{}", self.table).into())
     }
 
     fn title(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let dirty = if self.schema_buffer.is_dirty() { "*" } else { "" };
+        let ns = self.schema.as_deref().unwrap_or(&self.database);
         h_flex()
             .items_center()
             .gap(px(6.0))
             .child(Icon::new(LucideIcon::Table2).small())
-            .child(Label::new(format!("{dirty}{}.{}", self.database, self.table)).text_sm())
+            .child(Label::new(format!("{dirty}{ns}.{}", self.table)).text_sm())
     }
 
     fn inner_padding(&self, _cx: &App) -> bool {
@@ -181,6 +184,7 @@ impl TableDesignerPanel {
         app_state: Entity<AppState>,
         connection_id: Uuid,
         database: String,
+        schema: Option<String>,
         table: String,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -209,6 +213,7 @@ impl TableDesignerPanel {
             focus_handle: cx.focus_handle(),
             connection_id,
             database,
+            schema,
             table,
             engine,
             top_tab: TableTopTab::Data,
@@ -255,6 +260,7 @@ impl TableDesignerPanel {
         cx.notify();
 
         let db = self.database.clone();
+        let ns = self.schema.clone().unwrap_or_else(|| self.database.clone());
         let tbl = self.table.clone();
         let app_state = self.app_state.clone();
         let conn_id = self.connection_id;
@@ -269,15 +275,16 @@ impl TableDesignerPanel {
             None,
             move |session, _cancel| {
                 let db = db.clone();
+                let ns = ns.clone();
                 let tbl = tbl.clone();
                 async move {
                     let (cols_res, idxs_res, fks_res, checks_res, trigs_res, ddl_res) = tokio::join!(
-                        session.list_columns(&db, &tbl),
-                        session.list_indexes(&db, &tbl),
-                        session.list_foreign_keys(&db, &tbl),
-                        session.list_check_constraints(&db, &tbl),
-                        session.list_triggers(&db, Some(&tbl)),
-                        session.table_ddl(&db, &tbl),
+                        session.list_columns_in_db(&db, &ns, &tbl),
+                        session.list_indexes_in_db(&db, &ns, &tbl),
+                        session.list_foreign_keys_in_db(&db, &ns, &tbl),
+                        session.list_check_constraints_in_db(&db, &ns, &tbl),
+                        session.list_triggers_in_db(&db, &ns, Some(&tbl)),
+                        session.table_ddl_in_db(&db, &ns, &tbl),
                     );
                     let cols = cols_res?;
                     let idxs = idxs_res.unwrap_or_default();
@@ -353,9 +360,10 @@ impl TableDesignerPanel {
         self.data_error = None;
         cx.notify();
 
+        let target_ns = self.schema.as_deref().unwrap_or(&self.database);
         let qualified = self
             .engine
-            .quote_qualified(Some(&self.database), &self.table);
+            .quote_qualified(Some(target_ns), &self.table);
         let base_sql = format!("SELECT * FROM {qualified}");
         // Apply SQL-level `LIMIT (DEFAULT_FETCH_LIMIT + 1)` on initial table fetch so
         // the server never streams an entire multi-million-row table over the wire.
@@ -584,9 +592,10 @@ impl TableDesignerPanel {
         if !self.schema_buffer.is_dirty() || self.is_read_only(cx) {
             return;
         }
+        let target_ns = self.schema.as_deref().unwrap_or(&self.database);
         let statements = match self.schema_buffer.generate_preview_sql(
             self.engine,
-            Some(&self.database),
+            Some(target_ns),
             &self.table,
         ) {
             Ok(s) if !s.is_empty() => s,
@@ -1499,7 +1508,7 @@ impl Render for TableDesignerPanel {
             .and_then(|cache| {
                 cache
                     .get(self.connection_id)
-                    .and_then(|cc| cc.tables(&self.database))
+                    .and_then(|cc| cc.tables(self.schema.as_deref().unwrap_or(&self.database)))
                     .and_then(|tables| tables.iter().find(|t| t.name == self.table))
                     .and_then(|t| {
                         if t.data_length.is_some() || t.index_length.is_some() {
@@ -1568,7 +1577,13 @@ impl Render for TableDesignerPanel {
                             .text_color(UiTokens::db_cyan(theme)),
                     )
                     .child(
-                        Label::new(format!("{} /", self.database))
+                        Label::new(format!(
+                            "{} /",
+                            match &self.schema {
+                                Some(s) => format!("{}.{s}", self.database),
+                                None => self.database.clone(),
+                            }
+                        ))
                             .text_xs()
                             .text_color(muted),
                     )

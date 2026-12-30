@@ -109,15 +109,53 @@ pub trait DatabaseSession: Send + Sync {
 
     async fn list_tables(&self, database: &str) -> CoreResult<Vec<TableInfo>>;
 
+    async fn list_tables_in_db(
+        &self,
+        _database: &str,
+        schema: &str,
+    ) -> CoreResult<Vec<TableInfo>> {
+        self.list_tables(schema).await
+    }
+
     async fn list_views(&self, database: &str) -> CoreResult<Vec<ViewInfo>>;
+
+    async fn list_views_in_db(&self, _database: &str, schema: &str) -> CoreResult<Vec<ViewInfo>> {
+        self.list_views(schema).await
+    }
 
     async fn list_columns(&self, database: &str, table: &str) -> CoreResult<Vec<ColumnDefinition>>;
 
+    async fn list_columns_in_db(
+        &self,
+        _database: &str,
+        schema: &str,
+        table: &str,
+    ) -> CoreResult<Vec<ColumnDefinition>> {
+        self.list_columns(schema, table).await
+    }
+
     async fn list_indexes(&self, database: &str, table: &str) -> CoreResult<Vec<IndexInfo>>;
+
+    async fn list_indexes_in_db(
+        &self,
+        _database: &str,
+        schema: &str,
+        table: &str,
+    ) -> CoreResult<Vec<IndexInfo>> {
+        self.list_indexes(schema, table).await
+    }
 
     /// Lists all indexes across all tables in the specified database / schema.
     async fn list_database_indexes(&self, _database: &str) -> CoreResult<Vec<IndexInfo>> {
         Ok(Vec::new())
+    }
+
+    async fn list_database_indexes_in_db(
+        &self,
+        _database: &str,
+        schema: &str,
+    ) -> CoreResult<Vec<IndexInfo>> {
+        self.list_database_indexes(schema).await
     }
 
     async fn list_foreign_keys(
@@ -125,6 +163,15 @@ pub trait DatabaseSession: Send + Sync {
         database: &str,
         table: &str,
     ) -> CoreResult<Vec<ForeignKeyInfo>>;
+
+    async fn list_foreign_keys_in_db(
+        &self,
+        _database: &str,
+        schema: &str,
+        table: &str,
+    ) -> CoreResult<Vec<ForeignKeyInfo>> {
+        self.list_foreign_keys(schema, table).await
+    }
 
     /// Lists CHECK constraints on the specified table.
     async fn list_check_constraints(
@@ -135,15 +182,49 @@ pub trait DatabaseSession: Send + Sync {
         Ok(Vec::new())
     }
 
+    async fn list_check_constraints_in_db(
+        &self,
+        _database: &str,
+        schema: &str,
+        table: &str,
+    ) -> CoreResult<Vec<CheckConstraintInfo>> {
+        self.list_check_constraints(schema, table).await
+    }
+
     async fn list_triggers(
         &self,
         database: &str,
         table: Option<&str>,
     ) -> CoreResult<Vec<TriggerInfo>>;
 
+    async fn list_triggers_in_db(
+        &self,
+        _database: &str,
+        schema: &str,
+        table: Option<&str>,
+    ) -> CoreResult<Vec<TriggerInfo>> {
+        self.list_triggers(schema, table).await
+    }
+
     async fn list_routines(&self, database: &str) -> CoreResult<Vec<RoutineInfo>>;
 
+    async fn list_routines_in_db(
+        &self,
+        _database: &str,
+        schema: &str,
+    ) -> CoreResult<Vec<RoutineInfo>> {
+        self.list_routines(schema).await
+    }
+
     async fn list_sequences(&self, database: &str) -> CoreResult<Vec<SequenceInfo>>;
+
+    async fn list_sequences_in_db(
+        &self,
+        _database: &str,
+        schema: &str,
+    ) -> CoreResult<Vec<SequenceInfo>> {
+        self.list_sequences(schema).await
+    }
 
     async fn list_events(&self, database: &str) -> CoreResult<Vec<EventInfo>>;
 
@@ -155,8 +236,21 @@ pub trait DatabaseSession: Send + Sync {
         ))
     }
 
+    async fn database_ddl_in_db(&self, _database: &str, schema: &str) -> CoreResult<String> {
+        self.database_ddl(schema).await
+    }
+
     /// Returns the `CREATE TABLE ...` DDL statement for the specified table.
     async fn table_ddl(&self, database: &str, table: &str) -> CoreResult<String>;
+
+    async fn table_ddl_in_db(
+        &self,
+        _database: &str,
+        schema: &str,
+        table: &str,
+    ) -> CoreResult<String> {
+        self.table_ddl(schema, table).await
+    }
 
     /// Executes a SQL statement, streaming at most `request.fetch_limit` rows
     /// and honoring `cancel` (including server-side cancellation when supported).

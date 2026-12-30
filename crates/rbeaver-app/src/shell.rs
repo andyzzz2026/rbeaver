@@ -44,8 +44,8 @@ pub struct RBeaverShell {
     last_selected_db: Option<SharedString>,
     sql_tab_counter: usize,
     timezone_label: SharedString,
-    open_table_tabs: HashMap<(Uuid, String, String), WeakEntity<TableDesignerPanel>>,
-    open_db_viewer_tabs: HashMap<(Uuid, String), WeakEntity<DatabaseObjectViewerPanel>>,
+    open_table_tabs: HashMap<(Uuid, String, Option<String>, String), WeakEntity<TableDesignerPanel>>,
+    open_db_viewer_tabs: HashMap<(Uuid, String, Option<String>), WeakEntity<DatabaseObjectViewerPanel>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -131,11 +131,13 @@ impl RBeaverShell {
                 AppStateEvent::OpenObjectViewer {
                     connection_id,
                     database,
+                    schema,
                     object_name,
                 } => {
                     this.open_object_viewer_tab(
                         *connection_id,
                         database.clone(),
+                        schema.clone(),
                         object_name.clone(),
                         window,
                         cx,
@@ -494,6 +496,7 @@ impl RBeaverShell {
         &mut self,
         connection_id: Uuid,
         database: String,
+        schema: Option<String>,
         object_name: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -505,7 +508,7 @@ impl RBeaverShell {
         let app_state = self.app_state.clone();
         let handle = match object_name {
             Some(table) => {
-                let key = (connection_id, database.clone(), table.clone());
+                let key = (connection_id, database.clone(), schema.clone(), table.clone());
                 if let Some(existing) = self.open_table_tabs.get(&key).and_then(|w| w.upgrade()) {
                     panel_handle(existing)
                 } else {
@@ -514,6 +517,7 @@ impl RBeaverShell {
                             app_state,
                             connection_id,
                             database,
+                            schema,
                             table,
                             window,
                             cx,
@@ -524,7 +528,7 @@ impl RBeaverShell {
                 }
             }
             None => {
-                let key = (connection_id, database.clone());
+                let key = (connection_id, database.clone(), schema.clone());
                 if let Some(existing) = self
                     .open_db_viewer_tabs
                     .get(&key)
@@ -537,6 +541,7 @@ impl RBeaverShell {
                             app_state,
                             connection_id,
                             database,
+                            schema,
                             window,
                             cx,
                         )

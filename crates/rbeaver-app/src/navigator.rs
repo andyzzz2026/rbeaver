@@ -547,6 +547,7 @@ impl NavigatorPanel {
                     AppStateEvent::OpenObjectViewer {
                         connection_id,
                         database,
+                        schema: _,
                         object_name: Some(table),
                     } => {
                         this.active_table = Some((*connection_id, database.clone(), table.clone()));
@@ -788,6 +789,7 @@ impl NavigatorPanel {
 
         let app_state = self.app_state.clone();
         let target_ns = schema.clone().unwrap_or_else(|| db.clone());
+        let db_for_task = db.clone();
         let ns_for_task = target_ns.clone();
         match kind {
             FolderKind::Tables => {
@@ -799,8 +801,9 @@ impl NavigatorPanel {
                     RetryPolicy::ReconnectAndRetryOnce,
                     None,
                     move |session, _cancel| {
-                        let d = ns_for_task.clone();
-                        async move { session.list_tables(&d).await }
+                        let d = db_for_task.clone();
+                        let ns = ns_for_task.clone();
+                        async move { session.list_tables_in_db(&d, &ns).await }
                     },
                     cx,
                 );
@@ -873,8 +876,9 @@ impl NavigatorPanel {
                     RetryPolicy::ReconnectAndRetryOnce,
                     None,
                     move |session, _cancel| {
-                        let d = ns_for_task.clone();
-                        async move { session.list_views(&d).await }
+                        let d = db_for_task.clone();
+                        let ns = ns_for_task.clone();
+                        async move { session.list_views_in_db(&d, &ns).await }
                     },
                     cx,
                 );
@@ -919,8 +923,9 @@ impl NavigatorPanel {
                     RetryPolicy::ReconnectAndRetryOnce,
                     None,
                     move |session, _cancel| {
-                        let d = ns_for_task.clone();
-                        async move { session.list_routines(&d).await }
+                        let d = db_for_task.clone();
+                        let ns = ns_for_task.clone();
+                        async move { session.list_routines_in_db(&d, &ns).await }
                     },
                     cx,
                 );
@@ -965,8 +970,9 @@ impl NavigatorPanel {
                     RetryPolicy::ReconnectAndRetryOnce,
                     None,
                     move |session, _cancel| {
-                        let d = ns_for_task.clone();
-                        async move { session.list_triggers(&d, None).await }
+                        let d = db_for_task.clone();
+                        let ns = ns_for_task.clone();
+                        async move { session.list_triggers_in_db(&d, &ns, None).await }
                     },
                     cx,
                 );
@@ -1057,8 +1063,9 @@ impl NavigatorPanel {
                     RetryPolicy::ReconnectAndRetryOnce,
                     None,
                     move |session, _cancel| {
-                        let d = ns_for_task.clone();
-                        async move { session.list_sequences(&d).await }
+                        let d = db_for_task.clone();
+                        let ns = ns_for_task.clone();
+                        async move { session.list_sequences_in_db(&d, &ns).await }
                     },
                     cx,
                 );
@@ -1785,7 +1792,7 @@ impl NavigatorPanel {
                         .icon(Icon::new(LucideIcon::Layers).small())
                         .on_click(move |_, _, cx| {
                             st3.update(cx, |s, cx| {
-                                s.request_open_object_viewer(conn_id, db3.clone(), None, cx);
+                                s.request_open_object_viewer(conn_id, db3.clone(), None, None, cx);
                             });
                         }),
                 )
@@ -1812,6 +1819,7 @@ impl NavigatorPanel {
                 schema,
             } => {
                 let st1 = app_state.clone();
+                let db1 = db.clone();
                 let schema1 = schema.clone();
                 let st2 = app_state.clone();
                 let db2 = db.clone();
@@ -1833,7 +1841,13 @@ impl NavigatorPanel {
                         .icon(Icon::new(LucideIcon::Layers).small())
                         .on_click(move |_, _, cx| {
                             st1.update(cx, |s, cx| {
-                                s.request_open_object_viewer(conn_id, schema1.clone(), None, cx);
+                                s.request_open_object_viewer(
+                                    conn_id,
+                                    db1.clone(),
+                                    Some(schema1.clone()),
+                                    None,
+                                    cx,
+                                );
                             });
                         }),
                 )
@@ -1887,7 +1901,8 @@ impl NavigatorPanel {
             } => {
                 let target_ns = schema.clone().unwrap_or_else(|| db.clone());
                 let st1 = app_state.clone();
-                let ns1 = target_ns.clone();
+                let db1 = db.clone();
+                let schema1 = schema.clone();
                 let tbl1 = table.clone();
                 let st2 = app_state.clone();
                 let db2 = db.clone();
@@ -1904,7 +1919,8 @@ impl NavigatorPanel {
                             st1.update(cx, |s, cx| {
                                 s.request_open_object_viewer(
                                     conn_id,
-                                    ns1.clone(),
+                                    db1.clone(),
+                                    schema1.clone(),
                                     Some(tbl1.clone()),
                                     cx,
                                 );
@@ -2356,21 +2372,27 @@ fn render_tree_row(
         item = item.on_click(move |ev, _, cx| {
             if ev.click_count() >= 2 {
                 st.update(cx, |s, cx| {
-                    s.request_open_object_viewer(conn_id, db.clone(), None, cx);
+                    s.request_open_object_viewer(conn_id, db.clone(), None, None, cx);
                 });
             }
         });
     } else if let Some(NavNodeKey::Schema {
         conn_id,
+        db,
         schema,
-        ..
     }) = key
     {
         let st = app_state.clone();
         item = item.on_click(move |ev, _, cx| {
             if ev.click_count() >= 2 {
                 st.update(cx, |s, cx| {
-                    s.request_open_object_viewer(conn_id, schema.clone(), None, cx);
+                    s.request_open_object_viewer(
+                        conn_id,
+                        db.clone(),
+                        Some(schema.clone()),
+                        None,
+                        cx,
+                    );
                 });
             }
         });
@@ -2382,11 +2404,16 @@ fn render_tree_row(
     }) = key
     {
         // Single-click opens the table detail panel directly on the Data tab.
-        let target_ns = schema.unwrap_or(db);
         let st = app_state.clone();
         item = item.on_click(move |_, _, cx| {
             st.update(cx, |s, cx| {
-                s.request_open_object_viewer(conn_id, target_ns.clone(), Some(table.clone()), cx);
+                s.request_open_object_viewer(
+                    conn_id,
+                    db.clone(),
+                    schema.clone(),
+                    Some(table.clone()),
+                    cx,
+                );
             });
         });
     }

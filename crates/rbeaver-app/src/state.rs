@@ -66,6 +66,7 @@ pub enum AppStateEvent {
     OpenObjectViewer {
         connection_id: Uuid,
         database: String,
+        schema: Option<String>,
         object_name: Option<String>,
     },
     SchemaMetadataChanged {
@@ -418,12 +419,14 @@ impl AppState {
         &mut self,
         connection_id: Uuid,
         database: String,
+        schema: Option<String>,
         object_name: Option<String>,
         cx: &mut Context<Self>,
     ) {
         cx.emit(AppStateEvent::OpenObjectViewer {
             connection_id,
             database,
+            schema,
             object_name,
         });
     }

@@ -110,6 +110,7 @@ pub struct DatabaseObjectViewerPanel {
     focus_handle: FocusHandle,
     connection_id: Uuid,
     database: String,
+    schema: Option<String>,
     engine: EngineKind,
 
     active_tab: DbObjectTab,
@@ -154,15 +155,23 @@ impl BasePanel for DatabaseObjectViewerPanel {
 
 impl Panel for DatabaseObjectViewerPanel {
     fn tab_name(&self, _cx: &App) -> Option<SharedString> {
-        Some(format!("Objects — {}", self.database).into())
+        let label = match &self.schema {
+            Some(s) => format!("{}.{s}", self.database),
+            None => self.database.clone(),
+        };
+        Some(format!("Objects — {label}").into())
     }
 
     fn title(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let label = match &self.schema {
+            Some(s) => format!("{}.{s}", self.database),
+            None => self.database.clone(),
+        };
         h_flex()
             .items_center()
             .gap(px(6.0))
             .child(Icon::new(LucideIcon::Database).small())
-            .child(Label::new(format!("Objects — {}", self.database)).text_sm())
+            .child(Label::new(format!("Objects — {label}")).text_sm())
     }
 
     fn inner_padding(&self, _cx: &App) -> bool {
@@ -175,6 +184,7 @@ impl DatabaseObjectViewerPanel {
         app_state: Entity<AppState>,
         connection_id: Uuid,
         database: String,
+        schema: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -212,6 +222,7 @@ impl DatabaseObjectViewerPanel {
             focus_handle: cx.focus_handle(),
             connection_id,
             database,
+            schema,
             engine,
             active_tab: DbObjectTab::Tables,
             filter_input,
@@ -272,9 +283,11 @@ impl DatabaseObjectViewerPanel {
         let app_state = self.app_state.clone();
         let conn_id = self.connection_id;
         let db = self.database.clone();
+        let ns = self.schema.clone().unwrap_or_else(|| self.database.clone());
         match tab {
             DbObjectTab::Tables => {
                 let db_op = db.clone();
+                let ns_op = ns.clone();
                 let (_cancel, rx) = run_db_op(
                     &app_state,
                     conn_id,
@@ -284,7 +297,8 @@ impl DatabaseObjectViewerPanel {
                     None,
                     move |session, _cancel| {
                         let d = db_op.clone();
-                        async move { session.list_tables(&d).await }
+                        let s = ns_op.clone();
+                        async move { session.list_tables_in_db(&d, &s).await }
                     },
                     cx,
                 );
@@ -310,6 +324,7 @@ impl DatabaseObjectViewerPanel {
             }
             DbObjectTab::Views => {
                 let db_op = db.clone();
+                let ns_op = ns.clone();
                 let (_cancel, rx) = run_db_op(
                     &app_state,
                     conn_id,
@@ -319,7 +334,8 @@ impl DatabaseObjectViewerPanel {
                     None,
                     move |session, _cancel| {
                         let d = db_op.clone();
-                        async move { session.list_views(&d).await }
+                        let s = ns_op.clone();
+                        async move { session.list_views_in_db(&d, &s).await }
                     },
                     cx,
                 );
@@ -345,6 +361,7 @@ impl DatabaseObjectViewerPanel {
             }
             DbObjectTab::Indexes => {
                 let db_op = db.clone();
+                let ns_op = ns.clone();
                 let (_cancel, rx) = run_db_op(
                     &app_state,
                     conn_id,
@@ -354,7 +371,8 @@ impl DatabaseObjectViewerPanel {
                     None,
                     move |session, _cancel| {
                         let d = db_op.clone();
-                        async move { session.list_database_indexes(&d).await }
+                        let s = ns_op.clone();
+                        async move { session.list_database_indexes_in_db(&d, &s).await }
                     },
                     cx,
                 );
@@ -380,6 +398,7 @@ impl DatabaseObjectViewerPanel {
             }
             DbObjectTab::Procedures => {
                 let db_op = db.clone();
+                let ns_op = ns.clone();
                 let (_cancel, rx) = run_db_op(
                     &app_state,
                     conn_id,
@@ -389,7 +408,8 @@ impl DatabaseObjectViewerPanel {
                     None,
                     move |session, _cancel| {
                         let d = db_op.clone();
-                        async move { session.list_routines(&d).await }
+                        let s = ns_op.clone();
+                        async move { session.list_routines_in_db(&d, &s).await }
                     },
                     cx,
                 );
@@ -415,6 +435,7 @@ impl DatabaseObjectViewerPanel {
             }
             DbObjectTab::Sequences => {
                 let db_op = db.clone();
+                let ns_op = ns.clone();
                 let (_cancel, rx) = run_db_op(
                     &app_state,
                     conn_id,
@@ -424,7 +445,8 @@ impl DatabaseObjectViewerPanel {
                     None,
                     move |session, _cancel| {
                         let d = db_op.clone();
-                        async move { session.list_sequences(&d).await }
+                        let s = ns_op.clone();
+                        async move { session.list_sequences_in_db(&d, &s).await }
                     },
                     cx,
                 );
@@ -450,6 +472,7 @@ impl DatabaseObjectViewerPanel {
             }
             DbObjectTab::Triggers => {
                 let db_op = db.clone();
+                let ns_op = ns.clone();
                 let (_cancel, rx) = run_db_op(
                     &app_state,
                     conn_id,
@@ -459,7 +482,8 @@ impl DatabaseObjectViewerPanel {
                     None,
                     move |session, _cancel| {
                         let d = db_op.clone();
-                        async move { session.list_triggers(&d, None).await }
+                        let s = ns_op.clone();
+                        async move { session.list_triggers_in_db(&d, &s, None).await }
                     },
                     cx,
                 );
@@ -520,6 +544,7 @@ impl DatabaseObjectViewerPanel {
             }
             DbObjectTab::Source => {
                 let db_op = db.clone();
+                let ns_op = ns.clone();
                 let (_cancel, rx) = run_db_op(
                     &app_state,
                     conn_id,
@@ -529,7 +554,8 @@ impl DatabaseObjectViewerPanel {
                     None,
                     move |session, _cancel| {
                         let d = db_op.clone();
-                        async move { session.database_ddl(&d).await }
+                        let s = ns_op.clone();
+                        async move { session.database_ddl_in_db(&d, &s).await }
                     },
                     cx,
                 );
@@ -566,6 +592,7 @@ impl DatabaseObjectViewerPanel {
             state.request_open_object_viewer(
                 self.connection_id,
                 self.database.clone(),
+                self.schema.clone(),
                 Some(table_name),
                 cx,
             );

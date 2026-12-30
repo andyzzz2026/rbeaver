@@ -442,7 +442,16 @@ impl PostgresSession {
         sql: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> CoreResult<Vec<Row>> {
-        let db = self.resolve_target_db(None).await;
+        self.metadata_query_in_db(None, sql, params).await
+    }
+
+    async fn metadata_query_in_db(
+        &self,
+        database: Option<&str>,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> CoreResult<Vec<Row>> {
+        let db = self.resolve_target_db(database).await;
         for attempt in 0..2 {
             let lease = self
                 .acquire_from_pool(&self.metadata_pool, &db, None)
@@ -492,12 +501,480 @@ impl PostgresSession {
         unreachable!("metadata_query retry loop always returns")
     }
 
-    async fn metadata_query_opt(
+    async fn list_tables_impl(
         &self,
+        database: Option<&str>,
+        schema: &str,
+    ) -> CoreResult<Vec<TableInfo>> {
+        let sql = "SELECT n.nspname, \
+                          c.relname, \
+                          COALESCE(s.n_live_tup, GREATEST(c.reltuples::bigint, 0)) AS row_est, \
+                          pg_table_size(c.oid) AS data_len, \
+                          pg_indexes_size(c.oid) AS idx_len, \
+                          obj_description(c.oid, 'pg_class') AS comment \
+                   FROM pg_class c \
+                   JOIN pg_namespace n ON n.oid = c.relnamespace \
+                   LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid \
+                   WHERE n.nspname = $1 AND c.relkind IN ('r', 'p') \
+                   ORDER BY c.relname";
+        let rows = self.metadata_query_in_db(database, sql, &[&schema]).await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| TableInfo {
+                schema: row.get(0),
+                name: row.get(1),
+                engine: None,
+                auto_increment: None,
+                row_estimate: row
+                    .try_get::<_, i64>(2)
+                    .ok()
+                    .and_then(|v| u64::try_from(v).ok()),
+                data_length: row
+                    .try_get::<_, i64>(3)
+                    .ok()
+                    .and_then(|v| u64::try_from(v).ok()),
+                index_length: row
+                    .try_get::<_, i64>(4)
+                    .ok()
+                    .and_then(|v| u64::try_from(v).ok()),
+                collation: None,
+                comment: row.try_get::<_, Option<String>>(5).ok().flatten(),
+            })
+            .collect())
+    }
+
+    async fn list_views_impl(
+        &self,
+        database: Option<&str>,
+        schema: &str,
+    ) -> CoreResult<Vec<ViewInfo>> {
+        let sql = "SELECT schemaname, viewname, definition, false AS is_mat \
+                   FROM pg_views \
+                   WHERE schemaname = $1 \
+                   UNION ALL \
+                   SELECT schemaname, matviewname, definition, true AS is_mat \
+                   FROM pg_matviews \
+                   WHERE schemaname = $1 \
+                   ORDER BY 2";
+        let rows = self.metadata_query_in_db(database, sql, &[&schema]).await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| ViewInfo {
+                schema: row.get(0),
+                name: row.get(1),
+                definition: row.try_get::<_, Option<String>>(2).ok().flatten(),
+                is_materialized: row.get(3),
+            })
+            .collect())
+    }
+
+    async fn list_triggers_impl(
+        &self,
+        database: Option<&str>,
+        schema: &str,
+        table: Option<&str>,
+    ) -> CoreResult<Vec<TriggerInfo>> {
+        let rows = if let Some(tbl) = table {
+            let sql = "SELECT t.tgname, \
+                              c.relname, \
+                              CASE \
+                                  WHEN (t.tgtype::int & 2) <> 0 THEN 'BEFORE' \
+                                  WHEN (t.tgtype::int & 64) <> 0 THEN 'INSTEAD OF' \
+                                  ELSE 'AFTER' \
+                              END AS timing, \
+                              concat_ws(' OR ', \
+                                  CASE WHEN (t.tgtype::int & 4) <> 0 THEN 'INSERT' END, \
+                                  CASE WHEN (t.tgtype::int & 8) <> 0 THEN 'DELETE' END, \
+                                  CASE WHEN (t.tgtype::int & 16) <> 0 THEN 'UPDATE' END, \
+                                  CASE WHEN (t.tgtype::int & 32) <> 0 THEN 'TRUNCATE' END \
+                              ) AS event, \
+                              pg_get_triggerdef(t.oid) AS def \
+                       FROM pg_trigger t \
+                       JOIN pg_class c ON c.oid = t.tgrelid \
+                       JOIN pg_namespace n ON n.oid = c.relnamespace \
+                       WHERE NOT t.tgisinternal AND n.nspname = $1 AND c.relname = $2 \
+                       ORDER BY t.tgname";
+            self.metadata_query_in_db(database, sql, &[&schema, &tbl])
+                .await?
+        } else {
+            let sql = "SELECT t.tgname, \
+                              c.relname, \
+                              CASE \
+                                  WHEN (t.tgtype::int & 2) <> 0 THEN 'BEFORE' \
+                                  WHEN (t.tgtype::int & 64) <> 0 THEN 'INSTEAD OF' \
+                                  ELSE 'AFTER' \
+                              END AS timing, \
+                              concat_ws(' OR ', \
+                                  CASE WHEN (t.tgtype::int & 4) <> 0 THEN 'INSERT' END, \
+                                  CASE WHEN (t.tgtype::int & 8) <> 0 THEN 'DELETE' END, \
+                                  CASE WHEN (t.tgtype::int & 16) <> 0 THEN 'UPDATE' END, \
+                                  CASE WHEN (t.tgtype::int & 32) <> 0 THEN 'TRUNCATE' END \
+                              ) AS event, \
+                              pg_get_triggerdef(t.oid) AS def \
+                       FROM pg_trigger t \
+                       JOIN pg_class c ON c.oid = t.tgrelid \
+                       JOIN pg_namespace n ON n.oid = c.relnamespace \
+                       WHERE NOT t.tgisinternal AND n.nspname = $1 \
+                       ORDER BY c.relname, t.tgname";
+            self.metadata_query_in_db(database, sql, &[&schema]).await?
+        };
+
+        Ok(rows
+            .into_iter()
+            .map(|row| TriggerInfo {
+                name: row.get(0),
+                table_name: row.get(1),
+                timing: row.get(2),
+                event: row.get(3),
+                definition: row.try_get::<_, Option<String>>(4).ok().flatten(),
+            })
+            .collect())
+    }
+
+    async fn list_routines_impl(
+        &self,
+        database: Option<&str>,
+        schema: &str,
+    ) -> CoreResult<Vec<RoutineInfo>> {
+        let sql = "SELECT n.nspname, \
+                          p.proname, \
+                          p.prokind::text, \
+                          pg_catalog.format_type(p.prorettype, NULL) AS ret_type, \
+                          p.prosrc \
+                   FROM pg_proc p \
+                   JOIN pg_namespace n ON n.oid = p.pronamespace \
+                   WHERE n.nspname = $1 AND p.prokind IN ('f', 'p') \
+                   ORDER BY p.proname";
+        let rows = self.metadata_query_in_db(database, sql, &[&schema]).await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let kind_str: String = row.get(2);
+                let kind = if kind_str == "p" {
+                    RoutineKind::Procedure
+                } else {
+                    RoutineKind::Function
+                };
+                RoutineInfo {
+                    schema: row.get(0),
+                    name: row.get(1),
+                    kind,
+                    return_type: row.try_get::<_, Option<String>>(3).ok().flatten(),
+                    definition: row.try_get::<_, Option<String>>(4).ok().flatten(),
+                }
+            })
+            .collect())
+    }
+
+    async fn list_sequences_impl(
+        &self,
+        database: Option<&str>,
+        schema: &str,
+    ) -> CoreResult<Vec<SequenceInfo>> {
+        let sql = "SELECT schemaname, sequencename, start_value, increment_by, \
+                          min_value, max_value, last_value \
+                   FROM pg_sequences \
+                   WHERE schemaname = $1 \
+                   ORDER BY sequencename";
+        let rows = self.metadata_query_in_db(database, sql, &[&schema]).await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| SequenceInfo {
+                schema: row.get(0),
+                name: row.get(1),
+                start_value: row.try_get(2).ok().flatten(),
+                increment_by: row.try_get(3).ok().flatten(),
+                min_value: row.try_get(4).ok().flatten(),
+                max_value: row.try_get(5).ok().flatten(),
+                current_value: row.try_get(6).ok().flatten(),
+            })
+            .collect())
+    }
+
+    async fn list_columns_impl(
+        &self,
+        database: Option<&str>,
+        schema: &str,
+        table: &str,
+    ) -> CoreResult<Vec<ColumnDefinition>> {
+        let sql = "SELECT a.attname, \
+                          pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type, \
+                          NOT a.attnotnull AS is_nullable, \
+                          pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) AS default_val, \
+                          EXISTS ( \
+                              SELECT 1 FROM pg_index i \
+                              WHERE i.indrelid = c.oid AND i.indisprimary \
+                                AND a.attnum = ANY(i.indkey) \
+                          ) AS is_pk, \
+                          a.attidentity::text AS identity_kind, \
+                          col_description(c.oid, a.attnum) AS comment, \
+                          a.attnum::int4 AS ordinal_pos \
+                   FROM pg_attribute a \
+                   JOIN pg_class c ON c.oid = a.attrelid \
+                   JOIN pg_namespace n ON n.oid = c.relnamespace \
+                   LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum \
+                   WHERE n.nspname = $1 AND c.relname = $2 \
+                     AND a.attnum > 0 AND NOT a.attisdropped \
+                   ORDER BY a.attnum";
+        let rows = self
+            .metadata_query_in_db(database, sql, &[&schema, &table])
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let default_value: Option<String> = row.try_get(3).ok().flatten();
+                let identity_kind: Option<String> = row.try_get(5).ok().flatten();
+                let is_auto_increment = identity_kind
+                    .as_deref()
+                    .is_some_and(|k| k == "a" || k == "d")
+                    || default_value
+                        .as_deref()
+                        .is_some_and(|d| d.starts_with("nextval("));
+                let extra = match identity_kind.as_deref() {
+                    Some("a") => Some("GENERATED ALWAYS AS IDENTITY".to_string()),
+                    Some("d") => Some("GENERATED BY DEFAULT AS IDENTITY".to_string()),
+                    _ => None,
+                };
+                ColumnDefinition {
+                    name: row.get(0),
+                    data_type: row.get(1),
+                    nullable: row.get(2),
+                    default_value,
+                    is_primary_key: row.get(4),
+                    is_auto_increment,
+                    extra,
+                    comment: row.try_get::<_, Option<String>>(6).ok().flatten(),
+                    ordinal_position: row.try_get::<_, i32>(7).unwrap_or(0).max(0) as u32,
+                }
+            })
+            .collect())
+    }
+
+    async fn list_indexes_impl(
+        &self,
+        database: Option<&str>,
+        schema: &str,
+        table: &str,
+    ) -> CoreResult<Vec<IndexInfo>> {
+        let sql = "SELECT idx.relname AS index_name, \
+                          tbl.relname AS table_name, \
+                          ARRAY( \
+                              SELECT a.attname \
+                              FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) \
+                              JOIN pg_attribute a ON a.attrelid = tbl.oid AND a.attnum = k.attnum \
+                              ORDER BY k.ord \
+                          ) AS cols, \
+                          i.indisunique, \
+                          i.indisprimary, \
+                          am.amname AS index_type, \
+                          obj_description(idx.oid, 'pg_class') AS comment \
+                   FROM pg_index i \
+                   JOIN pg_class idx ON idx.oid = i.indexrelid \
+                   JOIN pg_class tbl ON tbl.oid = i.indrelid \
+                   JOIN pg_namespace n ON n.oid = tbl.relnamespace \
+                   JOIN pg_am am ON am.oid = idx.relam \
+                   WHERE n.nspname = $1 AND tbl.relname = $2 \
+                   ORDER BY idx.relname";
+        let rows = self
+            .metadata_query_in_db(database, sql, &[&schema, &table])
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| IndexInfo {
+                name: row.get(0),
+                table_name: row.get(1),
+                columns: row.try_get::<_, Vec<String>>(2).unwrap_or_default(),
+                is_unique: row.get(3),
+                is_primary: row.get(4),
+                index_type: row.try_get::<_, Option<String>>(5).ok().flatten(),
+                comment: row.try_get::<_, Option<String>>(6).ok().flatten(),
+            })
+            .collect())
+    }
+
+    async fn list_database_indexes_impl(
+        &self,
+        database: Option<&str>,
+        schema: &str,
+    ) -> CoreResult<Vec<IndexInfo>> {
+        let sql = "SELECT idx.relname AS index_name, \
+                          tbl.relname AS table_name, \
+                          ARRAY( \
+                              SELECT a.attname \
+                              FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) \
+                              JOIN pg_attribute a ON a.attrelid = tbl.oid AND a.attnum = k.attnum \
+                              ORDER BY k.ord \
+                          ) AS cols, \
+                          i.indisunique, \
+                          i.indisprimary, \
+                          am.amname AS index_type, \
+                          obj_description(idx.oid, 'pg_class') AS comment \
+                   FROM pg_index i \
+                   JOIN pg_class idx ON idx.oid = i.indexrelid \
+                   JOIN pg_class tbl ON tbl.oid = i.indrelid \
+                   JOIN pg_namespace n ON n.oid = tbl.relnamespace \
+                   JOIN pg_am am ON am.oid = idx.relam \
+                   WHERE n.nspname = $1 \
+                   ORDER BY tbl.relname, idx.relname";
+        let rows = self.metadata_query_in_db(database, sql, &[&schema]).await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| IndexInfo {
+                name: row.get(0),
+                table_name: row.get(1),
+                columns: row.try_get::<_, Vec<String>>(2).unwrap_or_default(),
+                is_unique: row.get(3),
+                is_primary: row.get(4),
+                index_type: row.try_get::<_, Option<String>>(5).ok().flatten(),
+                comment: row.try_get::<_, Option<String>>(6).ok().flatten(),
+            })
+            .collect())
+    }
+
+    async fn list_check_constraints_impl(
+        &self,
+        database: Option<&str>,
+        schema: &str,
+        table: &str,
+    ) -> CoreResult<Vec<CheckConstraintInfo>> {
+        let sql = "SELECT con.conname, tbl.relname, pg_get_constraintdef(con.oid) \
+                   FROM pg_constraint con \
+                   JOIN pg_class tbl ON tbl.oid = con.conrelid \
+                   JOIN pg_namespace n ON n.oid = tbl.relnamespace \
+                   WHERE con.contype = 'c' AND n.nspname = $1 AND tbl.relname = $2 \
+                   ORDER BY con.conname";
+        let rows = self
+            .metadata_query_in_db(database, sql, &[&schema, &table])
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| CheckConstraintInfo {
+                name: row.get(0),
+                table_name: row.get(1),
+                expression: row.get(2),
+            })
+            .collect())
+    }
+
+    async fn database_ddl_impl(
+        &self,
+        database: Option<&str>,
+        schema: &str,
+    ) -> CoreResult<String> {
+        let quoted = EngineKind::PostgreSql.quote_ident(schema);
+        let row = self
+            .metadata_query_opt_in_db(
+                database,
+                "SELECT pg_get_userbyid(nspowner), obj_description(oid, 'pg_namespace') \
+                 FROM pg_namespace WHERE nspname = $1",
+                &[&schema],
+            )
+            .await?;
+        if let Some(row) = row {
+            let owner: Option<String> = row.try_get(0).ok();
+            let comment: Option<String> = row.try_get(1).ok().flatten();
+            let mut ddl = match owner {
+                Some(o) => format!(
+                    "CREATE SCHEMA {quoted} AUTHORIZATION {};",
+                    EngineKind::PostgreSql.quote_ident(&o)
+                ),
+                None => format!("CREATE SCHEMA {quoted};"),
+            };
+            if let Some(c) = comment.filter(|s| !s.is_empty()) {
+                ddl.push_str(&format!(
+                    "\nCOMMENT ON SCHEMA {quoted} IS '{}';",
+                    c.replace('\'', "''")
+                ));
+            }
+            return Ok(ddl);
+        }
+        Ok(format!("CREATE SCHEMA {quoted};"))
+    }
+
+    async fn list_foreign_keys_impl(
+        &self,
+        database: Option<&str>,
+        schema: &str,
+        table: &str,
+    ) -> CoreResult<Vec<ForeignKeyInfo>> {
+        let sql = "SELECT con.conname, \
+                          tbl.relname, \
+                          ARRAY( \
+                              SELECT a.attname \
+                              FROM unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord) \
+                              JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum \
+                              ORDER BY k.ord \
+                          ) AS cols, \
+                          rn.nspname AS ref_schema, \
+                          rtbl.relname AS ref_table, \
+                          ARRAY( \
+                              SELECT a.attname \
+                              FROM unnest(con.confkey) WITH ORDINALITY AS k(attnum, ord) \
+                              JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.attnum \
+                              ORDER BY k.ord \
+                          ) AS ref_cols, \
+                          con.confupdtype::text, \
+                          con.confdeltype::text \
+                   FROM pg_constraint con \
+                   JOIN pg_class tbl ON tbl.oid = con.conrelid \
+                   JOIN pg_namespace n ON n.oid = tbl.relnamespace \
+                   JOIN pg_class rtbl ON rtbl.oid = con.confrelid \
+                   JOIN pg_namespace rn ON rn.oid = rtbl.relnamespace \
+                   WHERE con.contype = 'f' AND n.nspname = $1 AND tbl.relname = $2 \
+                   ORDER BY con.conname";
+        let rows = self
+            .metadata_query_in_db(database, sql, &[&schema, &table])
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| ForeignKeyInfo {
+                name: row.get(0),
+                table_name: row.get(1),
+                columns: row.try_get::<_, Vec<String>>(2).unwrap_or_default(),
+                referenced_schema: row.try_get::<_, Option<String>>(3).ok().flatten(),
+                referenced_table: row.get(4),
+                referenced_columns: row.try_get::<_, Vec<String>>(5).unwrap_or_default(),
+                on_update: row
+                    .try_get::<_, Option<String>>(6)
+                    .ok()
+                    .flatten()
+                    .map(|c| pg_fk_action_name(&c).to_string()),
+                on_delete: row
+                    .try_get::<_, Option<String>>(7)
+                    .ok()
+                    .flatten()
+                    .map(|c| pg_fk_action_name(&c).to_string()),
+            })
+            .collect())
+    }
+
+    async fn table_ddl_impl(
+        &self,
+        database: Option<&str>,
+        schema: &str,
+        table: &str,
+    ) -> CoreResult<String> {
+        let (columns, indexes, foreign_keys) = tokio::try_join!(
+            self.list_columns_impl(database, schema, table),
+            self.list_indexes_impl(database, schema, table),
+            self.list_foreign_keys_impl(database, schema, table),
+        )?;
+        Ok(reconstruct_create_table_ddl(
+            Some(schema),
+            table,
+            &columns,
+            &indexes,
+            &foreign_keys,
+        ))
+    }
+
+    async fn metadata_query_opt_in_db(
+        &self,
+        database: Option<&str>,
         sql: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> CoreResult<Option<Row>> {
-        let db = self.resolve_target_db(None).await;
+        let db = self.resolve_target_db(database).await;
         for attempt in 0..2 {
             let lease = self
                 .acquire_from_pool(&self.metadata_pool, &db, None)
@@ -896,195 +1373,73 @@ impl DatabaseSession for PostgresSession {
             .collect())
     }
 
-    async fn list_schemas(&self, _database: &str) -> CoreResult<Vec<String>> {
+    async fn list_schemas(&self, database: &str) -> CoreResult<Vec<String>> {
         let sql = "SELECT nspname \
                    FROM pg_namespace \
                    WHERE nspname NOT LIKE 'pg_temp_%' \
                      AND nspname NOT LIKE 'pg_toast_temp_%' \
                    ORDER BY nspname";
-        let rows = self.metadata_query(sql, &[]).await?;
+        let rows = self.metadata_query_in_db(Some(database), sql, &[]).await?;
         Ok(rows.into_iter().map(|r| r.get(0)).collect())
     }
 
     async fn list_tables(&self, schema: &str) -> CoreResult<Vec<TableInfo>> {
-        let sql = "SELECT n.nspname, \
-                          c.relname, \
-                          COALESCE(s.n_live_tup, GREATEST(c.reltuples::bigint, 0)) AS row_est, \
-                          pg_table_size(c.oid) AS data_len, \
-                          pg_indexes_size(c.oid) AS idx_len, \
-                          obj_description(c.oid, 'pg_class') AS comment \
-                   FROM pg_class c \
-                   JOIN pg_namespace n ON n.oid = c.relnamespace \
-                   LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid \
-                   WHERE n.nspname = $1 AND c.relkind IN ('r', 'p') \
-                   ORDER BY c.relname";
-        let rows = self.metadata_query(sql, &[&schema]).await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| TableInfo {
-                schema: row.get(0),
-                name: row.get(1),
-                engine: None,
-                auto_increment: None,
-                row_estimate: row
-                    .try_get::<_, i64>(2)
-                    .ok()
-                    .and_then(|v| u64::try_from(v).ok()),
-                data_length: row
-                    .try_get::<_, i64>(3)
-                    .ok()
-                    .and_then(|v| u64::try_from(v).ok()),
-                index_length: row
-                    .try_get::<_, i64>(4)
-                    .ok()
-                    .and_then(|v| u64::try_from(v).ok()),
-                collation: None,
-                comment: row.try_get::<_, Option<String>>(5).ok().flatten(),
-            })
-            .collect())
+        self.list_tables_impl(None, schema).await
+    }
+
+    async fn list_tables_in_db(
+        &self,
+        database: &str,
+        schema: &str,
+    ) -> CoreResult<Vec<TableInfo>> {
+        self.list_tables_impl(Some(database), schema).await
     }
 
     async fn list_views(&self, schema: &str) -> CoreResult<Vec<ViewInfo>> {
-        let sql = "SELECT schemaname, viewname, definition, false AS is_mat \
-                   FROM pg_views \
-                   WHERE schemaname = $1 \
-                   UNION ALL \
-                   SELECT schemaname, matviewname, definition, true AS is_mat \
-                   FROM pg_matviews \
-                   WHERE schemaname = $1 \
-                   ORDER BY 2";
-        let rows = self.metadata_query(sql, &[&schema]).await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| ViewInfo {
-                schema: row.get(0),
-                name: row.get(1),
-                definition: row.try_get::<_, Option<String>>(2).ok().flatten(),
-                is_materialized: row.get(3),
-            })
-            .collect())
+        self.list_views_impl(None, schema).await
+    }
+
+    async fn list_views_in_db(&self, database: &str, schema: &str) -> CoreResult<Vec<ViewInfo>> {
+        self.list_views_impl(Some(database), schema).await
     }
 
     async fn list_columns(&self, schema: &str, table: &str) -> CoreResult<Vec<ColumnDefinition>> {
-        let sql = "SELECT a.attname, \
-                          pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type, \
-                          NOT a.attnotnull AS is_nullable, \
-                          pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) AS default_val, \
-                          EXISTS ( \
-                              SELECT 1 FROM pg_index i \
-                              WHERE i.indrelid = c.oid AND i.indisprimary \
-                                AND a.attnum = ANY(i.indkey) \
-                          ) AS is_pk, \
-                          a.attidentity::text AS identity_kind, \
-                          col_description(c.oid, a.attnum) AS comment, \
-                          a.attnum::int4 AS ordinal_pos \
-                   FROM pg_attribute a \
-                   JOIN pg_class c ON c.oid = a.attrelid \
-                   JOIN pg_namespace n ON n.oid = c.relnamespace \
-                   LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum \
-                   WHERE n.nspname = $1 AND c.relname = $2 \
-                     AND a.attnum > 0 AND NOT a.attisdropped \
-                   ORDER BY a.attnum";
-        let rows = self.metadata_query(sql, &[&schema, &table]).await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| {
-                let default_value: Option<String> = row.try_get(3).ok().flatten();
-                let identity_kind: Option<String> = row.try_get(5).ok().flatten();
-                let is_auto_increment = identity_kind
-                    .as_deref()
-                    .is_some_and(|k| k == "a" || k == "d")
-                    || default_value
-                        .as_deref()
-                        .is_some_and(|d| d.starts_with("nextval("));
-                let extra = match identity_kind.as_deref() {
-                    Some("a") => Some("GENERATED ALWAYS AS IDENTITY".to_string()),
-                    Some("d") => Some("GENERATED BY DEFAULT AS IDENTITY".to_string()),
-                    _ => None,
-                };
-                ColumnDefinition {
-                    name: row.get(0),
-                    data_type: row.get(1),
-                    nullable: row.get(2),
-                    default_value,
-                    is_primary_key: row.get(4),
-                    is_auto_increment,
-                    extra,
-                    comment: row.try_get::<_, Option<String>>(6).ok().flatten(),
-                    ordinal_position: row.try_get::<_, i32>(7).unwrap_or(0).max(0) as u32,
-                }
-            })
-            .collect())
+        self.list_columns_impl(None, schema, table).await
+    }
+
+    async fn list_columns_in_db(
+        &self,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> CoreResult<Vec<ColumnDefinition>> {
+        self.list_columns_impl(Some(database), schema, table).await
     }
 
     async fn list_indexes(&self, schema: &str, table: &str) -> CoreResult<Vec<IndexInfo>> {
-        let sql = "SELECT idx.relname AS index_name, \
-                          tbl.relname AS table_name, \
-                          ARRAY( \
-                              SELECT a.attname \
-                              FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) \
-                              JOIN pg_attribute a ON a.attrelid = tbl.oid AND a.attnum = k.attnum \
-                              ORDER BY k.ord \
-                          ) AS cols, \
-                          i.indisunique, \
-                          i.indisprimary, \
-                          am.amname AS index_type, \
-                          obj_description(idx.oid, 'pg_class') AS comment \
-                   FROM pg_index i \
-                   JOIN pg_class idx ON idx.oid = i.indexrelid \
-                   JOIN pg_class tbl ON tbl.oid = i.indrelid \
-                   JOIN pg_namespace n ON n.oid = tbl.relnamespace \
-                   JOIN pg_am am ON am.oid = idx.relam \
-                   WHERE n.nspname = $1 AND tbl.relname = $2 \
-                   ORDER BY idx.relname";
-        let rows = self.metadata_query(sql, &[&schema, &table]).await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| IndexInfo {
-                name: row.get(0),
-                table_name: row.get(1),
-                columns: row.try_get::<_, Vec<String>>(2).unwrap_or_default(),
-                is_unique: row.get(3),
-                is_primary: row.get(4),
-                index_type: row.try_get::<_, Option<String>>(5).ok().flatten(),
-                comment: row.try_get::<_, Option<String>>(6).ok().flatten(),
-            })
-            .collect())
+        self.list_indexes_impl(None, schema, table).await
+    }
+
+    async fn list_indexes_in_db(
+        &self,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> CoreResult<Vec<IndexInfo>> {
+        self.list_indexes_impl(Some(database), schema, table).await
     }
 
     async fn list_database_indexes(&self, schema: &str) -> CoreResult<Vec<IndexInfo>> {
-        let sql = "SELECT idx.relname AS index_name, \
-                          tbl.relname AS table_name, \
-                          ARRAY( \
-                              SELECT a.attname \
-                              FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) \
-                              JOIN pg_attribute a ON a.attrelid = tbl.oid AND a.attnum = k.attnum \
-                              ORDER BY k.ord \
-                          ) AS cols, \
-                          i.indisunique, \
-                          i.indisprimary, \
-                          am.amname AS index_type, \
-                          obj_description(idx.oid, 'pg_class') AS comment \
-                   FROM pg_index i \
-                   JOIN pg_class idx ON idx.oid = i.indexrelid \
-                   JOIN pg_class tbl ON tbl.oid = i.indrelid \
-                   JOIN pg_namespace n ON n.oid = tbl.relnamespace \
-                   JOIN pg_am am ON am.oid = idx.relam \
-                   WHERE n.nspname = $1 \
-                   ORDER BY tbl.relname, idx.relname";
-        let rows = self.metadata_query(sql, &[&schema]).await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| IndexInfo {
-                name: row.get(0),
-                table_name: row.get(1),
-                columns: row.try_get::<_, Vec<String>>(2).unwrap_or_default(),
-                is_unique: row.get(3),
-                is_primary: row.get(4),
-                index_type: row.try_get::<_, Option<String>>(5).ok().flatten(),
-                comment: row.try_get::<_, Option<String>>(6).ok().flatten(),
-            })
-            .collect())
+        self.list_database_indexes_impl(None, schema).await
+    }
+
+    async fn list_database_indexes_in_db(
+        &self,
+        database: &str,
+        schema: &str,
+    ) -> CoreResult<Vec<IndexInfo>> {
+        self.list_database_indexes_impl(Some(database), schema)
+            .await
     }
 
     async fn list_check_constraints(
@@ -1092,51 +1447,25 @@ impl DatabaseSession for PostgresSession {
         schema: &str,
         table: &str,
     ) -> CoreResult<Vec<CheckConstraintInfo>> {
-        let sql = "SELECT con.conname, tbl.relname, pg_get_constraintdef(con.oid) \
-                   FROM pg_constraint con \
-                   JOIN pg_class tbl ON tbl.oid = con.conrelid \
-                   JOIN pg_namespace n ON n.oid = tbl.relnamespace \
-                   WHERE con.contype = 'c' AND n.nspname = $1 AND tbl.relname = $2 \
-                   ORDER BY con.conname";
-        let rows = self.metadata_query(sql, &[&schema, &table]).await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| CheckConstraintInfo {
-                name: row.get(0),
-                table_name: row.get(1),
-                expression: row.get(2),
-            })
-            .collect())
+        self.list_check_constraints_impl(None, schema, table).await
+    }
+
+    async fn list_check_constraints_in_db(
+        &self,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> CoreResult<Vec<CheckConstraintInfo>> {
+        self.list_check_constraints_impl(Some(database), schema, table)
+            .await
     }
 
     async fn database_ddl(&self, schema: &str) -> CoreResult<String> {
-        let quoted = EngineKind::PostgreSql.quote_ident(schema);
-        let row = self
-            .metadata_query_opt(
-                "SELECT pg_get_userbyid(nspowner), obj_description(oid, 'pg_namespace') \
-                 FROM pg_namespace WHERE nspname = $1",
-                &[&schema],
-            )
-            .await?;
-        if let Some(row) = row {
-            let owner: Option<String> = row.try_get(0).ok();
-            let comment: Option<String> = row.try_get(1).ok().flatten();
-            let mut ddl = match owner {
-                Some(o) => format!(
-                    "CREATE SCHEMA {quoted} AUTHORIZATION {};",
-                    EngineKind::PostgreSql.quote_ident(&o)
-                ),
-                None => format!("CREATE SCHEMA {quoted};"),
-            };
-            if let Some(c) = comment.filter(|s| !s.is_empty()) {
-                ddl.push_str(&format!(
-                    "\nCOMMENT ON SCHEMA {quoted} IS '{}';",
-                    c.replace('\'', "''")
-                ));
-            }
-            return Ok(ddl);
-        }
-        Ok(format!("CREATE SCHEMA {quoted};"))
+        self.database_ddl_impl(None, schema).await
+    }
+
+    async fn database_ddl_in_db(&self, database: &str, schema: &str) -> CoreResult<String> {
+        self.database_ddl_impl(Some(database), schema).await
     }
 
     async fn list_foreign_keys(
@@ -1144,53 +1473,17 @@ impl DatabaseSession for PostgresSession {
         schema: &str,
         table: &str,
     ) -> CoreResult<Vec<ForeignKeyInfo>> {
-        let sql = "SELECT con.conname, \
-                          tbl.relname, \
-                          ARRAY( \
-                              SELECT a.attname \
-                              FROM unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord) \
-                              JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum \
-                              ORDER BY k.ord \
-                          ) AS cols, \
-                          rn.nspname AS ref_schema, \
-                          rtbl.relname AS ref_table, \
-                          ARRAY( \
-                              SELECT a.attname \
-                              FROM unnest(con.confkey) WITH ORDINALITY AS k(attnum, ord) \
-                              JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.attnum \
-                              ORDER BY k.ord \
-                          ) AS ref_cols, \
-                          con.confupdtype::text, \
-                          con.confdeltype::text \
-                   FROM pg_constraint con \
-                   JOIN pg_class tbl ON tbl.oid = con.conrelid \
-                   JOIN pg_namespace n ON n.oid = tbl.relnamespace \
-                   JOIN pg_class rtbl ON rtbl.oid = con.confrelid \
-                   JOIN pg_namespace rn ON rn.oid = rtbl.relnamespace \
-                   WHERE con.contype = 'f' AND n.nspname = $1 AND tbl.relname = $2 \
-                   ORDER BY con.conname";
-        let rows = self.metadata_query(sql, &[&schema, &table]).await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| ForeignKeyInfo {
-                name: row.get(0),
-                table_name: row.get(1),
-                columns: row.try_get::<_, Vec<String>>(2).unwrap_or_default(),
-                referenced_schema: row.try_get::<_, Option<String>>(3).ok().flatten(),
-                referenced_table: row.get(4),
-                referenced_columns: row.try_get::<_, Vec<String>>(5).unwrap_or_default(),
-                on_update: row
-                    .try_get::<_, Option<String>>(6)
-                    .ok()
-                    .flatten()
-                    .map(|c| pg_fk_action_name(&c).to_string()),
-                on_delete: row
-                    .try_get::<_, Option<String>>(7)
-                    .ok()
-                    .flatten()
-                    .map(|c| pg_fk_action_name(&c).to_string()),
-            })
-            .collect())
+        self.list_foreign_keys_impl(None, schema, table).await
+    }
+
+    async fn list_foreign_keys_in_db(
+        &self,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> CoreResult<Vec<ForeignKeyInfo>> {
+        self.list_foreign_keys_impl(Some(database), schema, table)
+            .await
     }
 
     async fn list_triggers(
@@ -1198,112 +1491,40 @@ impl DatabaseSession for PostgresSession {
         schema: &str,
         table: Option<&str>,
     ) -> CoreResult<Vec<TriggerInfo>> {
-        let rows = if let Some(tbl) = table {
-            let sql = "SELECT t.tgname, \
-                              c.relname, \
-                              CASE \
-                                  WHEN (t.tgtype::int & 2) <> 0 THEN 'BEFORE' \
-                                  WHEN (t.tgtype::int & 64) <> 0 THEN 'INSTEAD OF' \
-                                  ELSE 'AFTER' \
-                              END AS timing, \
-                              concat_ws(' OR ', \
-                                  CASE WHEN (t.tgtype::int & 4) <> 0 THEN 'INSERT' END, \
-                                  CASE WHEN (t.tgtype::int & 8) <> 0 THEN 'DELETE' END, \
-                                  CASE WHEN (t.tgtype::int & 16) <> 0 THEN 'UPDATE' END, \
-                                  CASE WHEN (t.tgtype::int & 32) <> 0 THEN 'TRUNCATE' END \
-                              ) AS event, \
-                              pg_get_triggerdef(t.oid) AS def \
-                       FROM pg_trigger t \
-                       JOIN pg_class c ON c.oid = t.tgrelid \
-                       JOIN pg_namespace n ON n.oid = c.relnamespace \
-                       WHERE NOT t.tgisinternal AND n.nspname = $1 AND c.relname = $2 \
-                       ORDER BY t.tgname";
-            self.metadata_query(sql, &[&schema, &tbl]).await?
-        } else {
-            let sql = "SELECT t.tgname, \
-                              c.relname, \
-                              CASE \
-                                  WHEN (t.tgtype::int & 2) <> 0 THEN 'BEFORE' \
-                                  WHEN (t.tgtype::int & 64) <> 0 THEN 'INSTEAD OF' \
-                                  ELSE 'AFTER' \
-                              END AS timing, \
-                              concat_ws(' OR ', \
-                                  CASE WHEN (t.tgtype::int & 4) <> 0 THEN 'INSERT' END, \
-                                  CASE WHEN (t.tgtype::int & 8) <> 0 THEN 'DELETE' END, \
-                                  CASE WHEN (t.tgtype::int & 16) <> 0 THEN 'UPDATE' END, \
-                                  CASE WHEN (t.tgtype::int & 32) <> 0 THEN 'TRUNCATE' END \
-                              ) AS event, \
-                              pg_get_triggerdef(t.oid) AS def \
-                       FROM pg_trigger t \
-                       JOIN pg_class c ON c.oid = t.tgrelid \
-                       JOIN pg_namespace n ON n.oid = c.relnamespace \
-                       WHERE NOT t.tgisinternal AND n.nspname = $1 \
-                       ORDER BY c.relname, t.tgname";
-            self.metadata_query(sql, &[&schema]).await?
-        };
+        self.list_triggers_impl(None, schema, table).await
+    }
 
-        Ok(rows
-            .into_iter()
-            .map(|row| TriggerInfo {
-                name: row.get(0),
-                table_name: row.get(1),
-                timing: row.get(2),
-                event: row.get(3),
-                definition: row.try_get::<_, Option<String>>(4).ok().flatten(),
-            })
-            .collect())
+    async fn list_triggers_in_db(
+        &self,
+        database: &str,
+        schema: &str,
+        table: Option<&str>,
+    ) -> CoreResult<Vec<TriggerInfo>> {
+        self.list_triggers_impl(Some(database), schema, table).await
     }
 
     async fn list_routines(&self, schema: &str) -> CoreResult<Vec<RoutineInfo>> {
-        let sql = "SELECT n.nspname, \
-                          p.proname, \
-                          p.prokind::text, \
-                          pg_catalog.format_type(p.prorettype, NULL) AS ret_type, \
-                          p.prosrc \
-                   FROM pg_proc p \
-                   JOIN pg_namespace n ON n.oid = p.pronamespace \
-                   WHERE n.nspname = $1 AND p.prokind IN ('f', 'p') \
-                   ORDER BY p.proname";
-        let rows = self.metadata_query(sql, &[&schema]).await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| {
-                let kind_str: String = row.get(2);
-                let kind = if kind_str == "p" {
-                    RoutineKind::Procedure
-                } else {
-                    RoutineKind::Function
-                };
-                RoutineInfo {
-                    schema: row.get(0),
-                    name: row.get(1),
-                    kind,
-                    return_type: row.try_get::<_, Option<String>>(3).ok().flatten(),
-                    definition: row.try_get::<_, Option<String>>(4).ok().flatten(),
-                }
-            })
-            .collect())
+        self.list_routines_impl(None, schema).await
+    }
+
+    async fn list_routines_in_db(
+        &self,
+        database: &str,
+        schema: &str,
+    ) -> CoreResult<Vec<RoutineInfo>> {
+        self.list_routines_impl(Some(database), schema).await
     }
 
     async fn list_sequences(&self, schema: &str) -> CoreResult<Vec<SequenceInfo>> {
-        let sql = "SELECT schemaname, sequencename, start_value, increment_by, \
-                          min_value, max_value, last_value \
-                   FROM pg_sequences \
-                   WHERE schemaname = $1 \
-                   ORDER BY sequencename";
-        let rows = self.metadata_query(sql, &[&schema]).await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| SequenceInfo {
-                schema: row.get(0),
-                name: row.get(1),
-                start_value: row.try_get(2).ok().flatten(),
-                increment_by: row.try_get(3).ok().flatten(),
-                min_value: row.try_get(4).ok().flatten(),
-                max_value: row.try_get(5).ok().flatten(),
-                current_value: row.try_get(6).ok().flatten(),
-            })
-            .collect())
+        self.list_sequences_impl(None, schema).await
+    }
+
+    async fn list_sequences_in_db(
+        &self,
+        database: &str,
+        schema: &str,
+    ) -> CoreResult<Vec<SequenceInfo>> {
+        self.list_sequences_impl(Some(database), schema).await
     }
 
     async fn list_events(&self, _database: &str) -> CoreResult<Vec<EventInfo>> {
@@ -1311,18 +1532,16 @@ impl DatabaseSession for PostgresSession {
     }
 
     async fn table_ddl(&self, schema: &str, table: &str) -> CoreResult<String> {
-        let (columns, indexes, foreign_keys) = tokio::try_join!(
-            self.list_columns(schema, table),
-            self.list_indexes(schema, table),
-            self.list_foreign_keys(schema, table),
-        )?;
-        Ok(reconstruct_create_table_ddl(
-            Some(schema),
-            table,
-            &columns,
-            &indexes,
-            &foreign_keys,
-        ))
+        self.table_ddl_impl(None, schema, table).await
+    }
+
+    async fn table_ddl_in_db(
+        &self,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> CoreResult<String> {
+        self.table_ddl_impl(Some(database), schema, table).await
     }
 
     async fn execute_query(
@@ -1767,6 +1986,7 @@ fn map_pg_connect_err(err: tokio_postgres::Error) -> CoreError {
         if code == "28P01" || code == "28000" {
             return CoreError::AuthenticationFailed(db_err.message().to_string());
         }
+        return CoreError::ConnectionFailed(format!("{} (SQLSTATE {code})", db_err.message()));
     }
     CoreError::ConnectionFailed(err.to_string())
 }
