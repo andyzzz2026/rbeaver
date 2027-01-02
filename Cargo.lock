@@ -6542,7 +6542,7 @@ dependencies = [
 
 [[package]]
 name = "rbeaver-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "gpui-kit",
@@ -6562,7 +6562,7 @@ dependencies = [
 
 [[package]]
 name = "rbeaver-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -6580,7 +6580,7 @@ dependencies = [
 
 [[package]]
 name = "rbeaver-driver-mysql"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -6594,7 +6594,7 @@ dependencies = [
 
 [[package]]
 name = "rbeaver-driver-postgres"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -6615,7 +6615,7 @@ dependencies = [
 
 [[package]]
 name = "rbeaver-storage"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "directories",
